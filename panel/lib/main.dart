@@ -2336,7 +2336,9 @@ class _GenesisHomeState extends State<GenesisHome> {
                       Text(
                         device.stateSource == 'ha_event'
                             ? 'Zdroj pozorovania: udalosť Home Assistant'
-                            : 'Zdroj pozorovania: snímka Home Assistant',
+                            : device.stateSource == 'ha_snapshot'
+                                ? 'Zdroj pozorovania: snímka Home Assistant'
+                                : 'Zdroj pozorovania: neznámy',
                         style: theme.textTheme.labelMedium,
                       ),
                     ],
