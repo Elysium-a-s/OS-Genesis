@@ -76,6 +76,12 @@ Toto API zatiaľ nie je overené na pilotnom zariadení. Automatické spúšťan
 
 História sa zbiera až od schémy v4; staré HA udalosti sa spätne nedopĺňajú. Chýbajúci alebo neistý pôvod sa nezapisuje ako externá udalosť. Okno má najviac 30 dní a pri viac než 1000 udalostiach sa požiadavka odmietne, aby neúplný výsledok nevyzeral ako bezkonfliktný. Podmienky, závislosti a fyzický pilotný test ešte nie sú simulované, preto je výsledok zatiaľ náhľad kandidátnych konfliktov.
 
+## Prenos pravidiel (ELYSIUM-468)
+
+Owner môže poslať existujúci v1 Rule/Plan dokument na `POST /v1/plans/export`. Odpoveď je verziovaný prenosný dokument bez domácnosti, aktéra a tokenov. `POST /v1/plans/import/preview` prijme tento dokument, priradí cieľovú domácnosť a aktuálneho ownera, vypíše požadované capability a chýbajúce zariadenia z aktuálneho HA inventára. Náhľad nikdy neregistruje trigger, nezačne beh a neodošle povel (`activated: false`). Rovnaký dokument zachováva trigger, podmienky a kroky pravidla. Oba endpointy vyžadujú owner token.
+
+Runtime zatiaľ nemá register celých pravidiel, preto export prijíma explicitný Rule/Plan dokument. Import je iba náhľad; aktiváciu treba riešiť osobitným schvaľovacím tokom po doplnení registra a bezpečného automatického vykonávania.
+
 ## Časovo obmedzený prístup
 
 `core/src/grant.rs` vykoná rozhodnutie Behavior enginu ako dočasný unlock a pri expirácii ho vráti späť. Rozhodnutie musí prejsť kontraktom z `contracts/behavior/v1/decision.schema.json`; grant otvára iba operácia `apply` a iba vtedy, keď je okno `valid_from`–`expires_at` práve otvorené.

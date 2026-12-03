@@ -27,6 +27,7 @@ use genesis_core::{
     ledger::{Actor, ActorType, CommandRequest, Ledger, LedgerError, Snapshot, Status},
     plan_run,
     rule_plan::{self, Plan, Rejection},
+    rule_portability::{self, PortableRule},
     rule_simulation,
     rule_trigger::{self, RuleTrigger, Trigger},
     voice,
@@ -256,6 +257,11 @@ fn app(state: AppState) -> Router {
             axum::routing::post(register_rule_trigger),
         )
         .route("/v1/rule-fires", get(list_rule_fires))
+        .route("/v1/plans/export", axum::routing::post(export_rule))
+        .route(
+            "/v1/plans/import/preview",
+            axum::routing::post(preview_import),
+        )
         .route("/v1/plans/simulate", axum::routing::post(simulate_rules))
         .route("/v1/plans/run", axum::routing::post(run_manual_plan))
         .route("/v1/plans/runs/{run_id}", get(get_plan_run))
@@ -1252,6 +1258,40 @@ async fn list_rule_fires(
     rule_trigger::recent_fires(&ledger, &state.household_id)
         .map(Json)
         .map_err(map_ledger_error)
+}
+
+async fn export_rule(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(plan): Json<Plan>,
+) -> Result<Json<PortableRule>, StatusCode> {
+    household_owner(&headers, &state).await?;
+    if plan.household_id != state.household_id {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    rule_portability::export(&plan)
+        .map(Json)
+        .map_err(|_| StatusCode::UNPROCESSABLE_ENTITY)
+}
+
+async fn preview_import(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(rule): Json<PortableRule>,
+) -> Result<Json<rule_portability::ImportPreview>, StatusCode> {
+    let owner = household_owner(&headers, &state).await?;
+    let devices = state.inventory.devices().await;
+    rule_portability::preview(
+        rule,
+        &state.household_id,
+        rule_plan::PlanActor {
+            actor_type: ActorType::User,
+            actor_id: owner.actor_id,
+        },
+        &devices,
+    )
+    .map(Json)
+    .map_err(|_| StatusCode::UNPROCESSABLE_ENTITY)
 }
 
 #[derive(Deserialize)]
@@ -2518,6 +2558,65 @@ mod tests {
             call(state, "GET", "/v1/plans/runs/run:one", Some(&token), None).await;
         assert_eq!(found, StatusCode::OK);
         assert_eq!(receipt, first);
+    }
+
+    #[tokio::test]
+    async fn portable_rule_round_trip_previews_missing_devices_without_activation() {
+        let mut state = test_state(None);
+        state.write_token = Some("o".repeat(32));
+        state.guest_token = Some("g".repeat(32));
+        state.inventory = Inventory::with(vec![pilot_light("ha:light.living", "Light")]);
+        let plan = serde_json::json!({
+            "schema_version":"1.0", "kind":"rule_plan", "household_id":"pilot-home",
+            "plan_id":"plan:portable", "revision":1,
+            "actor":{"actor_type":"user","actor_id":"user:old"},
+            "trigger":{"type":"device_state","device_id":"ha:switch.motion","capability_id":"power","value":true},
+            "conditions":[], "steps":[{"step_id":"step:one","device_id":"ha:light.living",
+                "capability_id":"power","operation":"set","value":true,"depends_on":[],
+                "required_role":"member","requires_confirmation":false,"on_failure":"stop"}]
+        });
+        let (guest, _) = call(
+            state.clone(),
+            "POST",
+            "/v1/plans/export",
+            Some(&"g".repeat(32)),
+            Some(plan.to_string()),
+        )
+        .await;
+        assert_eq!(guest, StatusCode::FORBIDDEN);
+        let (export_status, package) = call(
+            state.clone(),
+            "POST",
+            "/v1/plans/export",
+            Some(&"o".repeat(32)),
+            Some(plan.to_string()),
+        )
+        .await;
+        assert_eq!(export_status, StatusCode::OK);
+        assert!(package.get("household_id").is_none());
+        assert!(package.get("actor").is_none());
+        let (preview_status, preview) = call(
+            state.clone(),
+            "POST",
+            "/v1/plans/import/preview",
+            Some(&"o".repeat(32)),
+            Some(package.to_string()),
+        )
+        .await;
+        assert_eq!(preview_status, StatusCode::OK);
+        assert_eq!(preview["plan"]["trigger"], plan["trigger"]);
+        assert_eq!(preview["plan"]["steps"], plan["steps"]);
+        assert_eq!(preview["plan"]["household_id"], "pilot-home");
+        assert_eq!(preview["missing_devices"][0], "ha:switch.motion");
+        assert_eq!(preview["can_activate"], false);
+        assert_eq!(preview["activated"], false);
+        assert!(state
+            .ledger
+            .lock()
+            .await
+            .recent("pilot-home", 10)
+            .unwrap()
+            .is_empty());
     }
 
     #[tokio::test]
