@@ -31,7 +31,7 @@ use genesis_core::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use subtle::ConstantTimeEq;
-use tokio::sync::Mutex;
+use tokio::sync::{mpsc, Mutex};
 use tower_http::services::ServeDir;
 use tracing_subscriber::EnvFilter;
 use uuid::Uuid;
@@ -1090,8 +1090,21 @@ async fn register_rule_trigger(
     Json(rule): Json<RuleTrigger>,
 ) -> Result<StatusCode, StatusCode> {
     household_owner(&headers, &state).await?;
-    if rule.household_id != state.household_id || !matches!(&rule.trigger, Trigger::At { .. }) {
+    if rule.household_id != state.household_id {
         return Err(StatusCode::UNPROCESSABLE_ENTITY);
+    }
+    if let Trigger::DeviceState {
+        device_id,
+        capability_id,
+        ..
+    } = &rule.trigger
+    {
+        let known = state.inventory.devices().await.into_iter().any(|device| {
+            device.device_id == device_id.as_str() && device.capability_id == capability_id.as_str()
+        });
+        if !known {
+            return Err(StatusCode::UNPROCESSABLE_ENTITY);
+        }
     }
     let ledger = state.ledger.lock().await;
     rule_trigger::register(&ledger, &rule).map_err(map_ledger_error)?;
@@ -1436,6 +1449,46 @@ async fn rule_trigger_sweeper(ledger: Arc<Mutex<Ledger>>, household_id: String) 
     }
 }
 
+async fn rule_state_listener(
+    ledger: Arc<Mutex<Ledger>>,
+    household_id: String,
+    mut changes: mpsc::Receiver<ha::HaStateChange>,
+) {
+    while let Some(change) = changes.recv().await {
+        let ledger = ledger.lock().await;
+        let origin = match rule_trigger::classify_origin(
+            &ledger,
+            &household_id,
+            change.context_id.as_deref(),
+            &change.device_id,
+            change.new_value,
+        ) {
+            Ok(origin) => origin,
+            Err(error) => {
+                tracing::warn!(%error, "classifying HA state event failed");
+                continue;
+            }
+        };
+        let observed = rule_trigger::StateChange {
+            household_id: &household_id,
+            device_id: &change.device_id,
+            capability_id: "power",
+            old_value: change.old_value,
+            new_value: change.new_value,
+            occurrence_key: change.context_id.as_deref(),
+            origin,
+        };
+        match rule_trigger::state_changed(&ledger, observed, Utc::now()) {
+            Ok(fires) => {
+                for fire in fires {
+                    tracing::info!(plan_id = %fire.plan_id, revision = fire.revision, "state rule trigger claimed; no device action sent");
+                }
+            }
+            Err(error) => tracing::warn!(%error, "claiming HA state trigger failed"),
+        }
+    }
+}
+
 async fn reconcile_sweeper(config: HaConfig, inventory: Inventory, ledger: Arc<Mutex<Ledger>>) {
     let mut ticker = tokio::time::interval(RECONCILE_TICK);
     loop {
@@ -1509,11 +1562,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         tracing::info!(key_id = channel.key_id(), "Behavior channel configured");
     }
     if let Some(ha_config) = ha_config.clone() {
+        let (changes, receiver) = mpsc::channel(256);
+        tokio::spawn(rule_state_listener(
+            Arc::clone(&ledger),
+            config.household_id.clone(),
+            receiver,
+        ));
         tokio::spawn(ha::run(
             ha_config.clone(),
             inventory.clone(),
             ha_registry.clone(),
             ha_link.clone(),
+            changes,
         ));
         tokio::spawn(reconcile_sweeper(
             ha_config,
@@ -2219,6 +2279,46 @@ mod tests {
         let (status, fires) = call(state, "GET", "/v1/rule-fires", Some(&owner), None).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(fires.as_array().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn state_trigger_requires_a_known_device_and_owner() {
+        let mut state = test_state(Some("r".repeat(32)));
+        state.write_token = Some("o".repeat(32));
+        let input = serde_json::json!({
+            "household_id": "pilot-home",
+            "plan_id": "plan:light",
+            "revision": 1,
+            "trigger": {"type": "device_state", "device_id": "ha:light.living", "capability_id": "power", "value": true}
+        }).to_string();
+        let (unknown, _) = call(
+            state.clone(),
+            "POST",
+            "/v1/rule-triggers",
+            Some(&"o".repeat(32)),
+            Some(input.clone()),
+        )
+        .await;
+        assert_eq!(unknown, StatusCode::UNPROCESSABLE_ENTITY);
+        state.inventory = Inventory::with(vec![pilot_light("ha:light.living", "Svetlo")]);
+        let (forbidden, _) = call(
+            state.clone(),
+            "POST",
+            "/v1/rule-triggers",
+            Some(&"r".repeat(32)),
+            Some(input.clone()),
+        )
+        .await;
+        assert_eq!(forbidden, StatusCode::FORBIDDEN);
+        let (created, _) = call(
+            state,
+            "POST",
+            "/v1/rule-triggers",
+            Some(&"o".repeat(32)),
+            Some(input),
+        )
+        .await;
+        assert_eq!(created, StatusCode::CREATED);
     }
 
     #[tokio::test]

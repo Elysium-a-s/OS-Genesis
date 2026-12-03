@@ -60,7 +60,9 @@ Ledger zatiaľ žiadny príkaz sám neodosiela a nemá HTTP endpoint. Idempotenc
 
 Vlastník môže zaregistrovať jednorazový časový trigger cez `POST /v1/rule-triggers` s `household_id`, `plan_id`, `revision` a `trigger: {"type":"at","at":"...Z"}`. Core ho každých 30 sekúnd vyhodnotí aj bez internetu alebo HA spojenia. `GET /v1/rule-fires` vracia najviac 100 posledných trvalo uložených výskytov. Unikátny kľúč `(household_id, plan_id, revision, occurrence_key)` zabráni ďalšiemu výskytu po reštarte. Zmena revízie vyžaduje vyššie číslo; rovnaká revízia s iným obsahom sa odmietne.
 
-Výskyt **nie je vykonanie plánu ani povelu**. Zatiaľ sa iba uloží a vypíše do diagnostického logu. Stavový trigger má v jadre kontrolu zmeny hodnoty a deduplikácie, ale z HA WebSocketu sa naň ešte nič nepripája: najprv treba bezpečne rozlíšiť HA udalosť od potvrdenia vlastného povelu. ELYSIUM-466 doplní autorizované vykonanie krokov z plného Rule/Plan kontraktu. API preto zatiaľ neprijíma aktiváciu stavového triggera.
+Vlastník môže zaregistrovať aj stavový trigger `{"type":"device_state","device_id":"ha:light.living","capability_id":"power","value":true}` pre zariadenie v aktuálnom HA inventári. HA WebSocket udalosť ho vyhodnotí iba pri známej zmene `off → on`, platnom kontexte poskytovateľa a bez zhody s vlastným alebo neistým povelom Genesis. Rovnaký kontext pre daný plán a revíziu vytvorí iba jeden výskyt. Pri chýbajúcom kontexte, neznámom starom stave alebo neistom pôvode sa výskyt nevytvorí.
+
+Výskyt **nie je vykonanie plánu ani povelu**. Zatiaľ sa iba uloží a vypíše do diagnostického logu. ELYSIUM-466 doplní autorizované vykonanie krokov z plného Rule/Plan kontraktu. Fyzické správanie a pôvod HA udalostí treba overiť na pilotnom zariadení.
 
 ## Časovo obmedzený prístup
 

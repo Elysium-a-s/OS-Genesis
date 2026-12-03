@@ -64,6 +64,43 @@ pub enum EventOrigin {
     Unclassified,
 }
 
+/// A matching ledger context is Genesis's own command. An unresolved command
+/// to the same target makes attribution uncertain, so it cannot fire a rule.
+pub fn classify_origin(
+    ledger: &Ledger,
+    household_id: &str,
+    context_id: Option<&str>,
+    device_id: &str,
+    value: bool,
+) -> Result<EventOrigin, LedgerError> {
+    let Some(context_id) = context_id.filter(|id| valid_id(id)) else {
+        return Ok(EventOrigin::Unclassified);
+    };
+    let own: i64 = ledger.connection().query_row(
+        "SELECT COUNT(*) FROM command_events e JOIN commands c ON c.command_id = e.command_id
+         WHERE c.household_id = ?1
+           AND json_extract(e.event_json, '$.evidence.reference') = ?2",
+        params![household_id, context_id],
+        |row| row.get(0),
+    )?;
+    if own > 0 {
+        return Ok(EventOrigin::GenesisCommand);
+    }
+    let uncertain: i64 = ledger.connection().query_row(
+        "SELECT COUNT(*) FROM commands
+         WHERE household_id = ?1
+           AND json_extract(snapshot_json, '$.request.device_id') = ?2
+           AND json_extract(snapshot_json, '$.request.value') = ?3
+           AND json_extract(snapshot_json, '$.status') IN ('accepted', 'sent', 'unknown')",
+        params![household_id, device_id, value as i64],
+        |row| row.get(0),
+    )?;
+    if uncertain > 0 {
+        return Ok(EventOrigin::Unclassified);
+    }
+    Ok(EventOrigin::External)
+}
+
 pub struct StateChange<'a> {
     pub household_id: &'a str,
     pub device_id: &'a str,
@@ -281,7 +318,9 @@ pub fn recent_fires(ledger: &Ledger, household_id: &str) -> Result<Vec<Fire>, Le
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ledger::{Actor, ActorType, CommandRequest, Evidence, EvidenceKind, Status};
     use chrono::TimeZone;
+    use serde_json::json;
 
     fn at(hour: u32) -> DateTime<Utc> {
         Utc.with_ymd_and_hms(2026, 12, 3, hour, 0, 0).unwrap()
@@ -408,5 +447,104 @@ mod tests {
         assert!(register(&ledger, &rule).is_err());
         assert!(due(&ledger, "home:one", at(19)).unwrap().is_empty());
         assert_eq!(due(&ledger, "home:one", at(20)).unwrap()[0].revision, 2);
+    }
+
+    #[test]
+    fn provider_context_and_uncertain_command_are_not_external_events() {
+        let mut ledger = Ledger::open(":memory:").unwrap();
+        assert_eq!(
+            classify_origin(
+                &ledger,
+                "home:one",
+                Some("ctx:other"),
+                "ha:light.living",
+                true
+            )
+            .unwrap(),
+            EventOrigin::External
+        );
+        let actor = Actor {
+            actor_type: ActorType::User,
+            actor_id: "user:one".to_owned(),
+        };
+        ledger
+            .accept(CommandRequest {
+                household_id: "home:one".to_owned(),
+                command_id: "cmd:one".to_owned(),
+                device_id: "ha:light.living".to_owned(),
+                capability_id: "power".to_owned(),
+                value: json!(true),
+                actor: actor.clone(),
+                idempotency_key: "idem:one".to_owned(),
+                correlation_id: "corr:one".to_owned(),
+            })
+            .unwrap();
+        ledger
+            .transition(
+                "cmd:one",
+                Status::Unknown,
+                actor,
+                None,
+                Some("result_unverified".to_owned()),
+            )
+            .unwrap();
+        assert_eq!(
+            classify_origin(
+                &ledger,
+                "home:one",
+                Some("ctx:other"),
+                "ha:light.living",
+                true
+            )
+            .unwrap(),
+            EventOrigin::Unclassified
+        );
+        assert_eq!(
+            classify_origin(&ledger, "home:one", None, "ha:light.living", true).unwrap(),
+            EventOrigin::Unclassified
+        );
+        let actor = Actor {
+            actor_type: ActorType::User,
+            actor_id: "user:one".to_owned(),
+        };
+        ledger
+            .accept(CommandRequest {
+                household_id: "home:one".to_owned(),
+                command_id: "cmd:two".to_owned(),
+                device_id: "ha:light.living".to_owned(),
+                capability_id: "power".to_owned(),
+                value: json!(true),
+                actor: actor.clone(),
+                idempotency_key: "idem:two".to_owned(),
+                correlation_id: "corr:two".to_owned(),
+            })
+            .unwrap();
+        ledger
+            .transition("cmd:two", Status::Sent, actor.clone(), None, None)
+            .unwrap();
+        ledger
+            .transition(
+                "cmd:two",
+                Status::ProviderConfirmed,
+                actor,
+                Some(Evidence {
+                    kind: EvidenceKind::ProviderAck,
+                    reference: "ctx:own".to_owned(),
+                    at: "2026-12-03T20:00:00Z".to_owned(),
+                }),
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            classify_origin(
+                &ledger,
+                "home:one",
+                Some("ctx:own"),
+                "ha:light.living",
+                true
+            )
+            .unwrap(),
+            EventOrigin::GenesisCommand
+        );
     }
 }
