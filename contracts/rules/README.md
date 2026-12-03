@@ -16,6 +16,11 @@ the plan definition does not carry a reusable execution key. A failed step
 stops dependent steps. `compensate` means a request to consider a safe inverse,
 not permission to blindly repeat a physical action.
 
+`core/src/rule_plan.rs` now parses the v1 document and checks manual plans
+against the live HA power inventory, caller, role, conditions, confirmation
+policy and dependency order. This is a prerequisite for ELYSIUM-466, not an
+exposed execution endpoint; no plan action is sent yet.
+
 `revision` changes when a plan is edited. A future executor should persist the
 exact revision used for each run. Trigger evaluation, scheduling, retries,
 compensation and physical device checks belong to later implementation stories
