@@ -62,7 +62,13 @@ Vlastník môže zaregistrovať jednorazový časový trigger cez `POST /v1/rule
 
 Vlastník môže zaregistrovať aj stavový trigger `{"type":"device_state","device_id":"ha:light.living","capability_id":"power","value":true}` pre zariadenie v aktuálnom HA inventári. HA WebSocket udalosť ho vyhodnotí iba pri známej zmene `off → on`, platnom kontexte poskytovateľa a bez zhody s vlastným alebo neistým povelom Genesis. Rovnaký kontext pre daný plán a revíziu vytvorí iba jeden výskyt. Pri chýbajúcom kontexte, neznámom starom stave alebo neistom pôvode sa výskyt nevytvorí.
 
-Výskyt **nie je vykonanie plánu ani povelu**. Zatiaľ sa iba uloží a vypíše do diagnostického logu. ELYSIUM-466 doplní autorizované vykonanie krokov z plného Rule/Plan kontraktu. Fyzické správanie a pôvod HA udalostí treba overiť na pilotnom zariadení.
+Výskyt **nie je vykonanie plánu ani povelu**. Zatiaľ sa iba uloží a vypíše do diagnostického logu. Fyzické správanie a pôvod HA udalostí treba overiť na pilotnom zariadení.
+
+## Ručné vykonanie plánu (ELYSIUM-466)
+
+`POST /v1/plans/run` prijíma `run_id` a v1 `plan` pre manuálny trigger. Skontroluje autentifikovaného volajúceho, domácnosť, živý HA inventár, typ `power`, podmienky a poradie závislostí. Nepodporované potvrdenie, citlivé zariadenie, `notify` a `compensate` odmietne pred prvým povelom. Pred odoslaním založí trvalý beh a rezervuje každý krok. Pokračuje len po `device_confirmed`; `provider_confirmed` alebo neistý výsledok zastaví beh ako `unknown`. Rovnaké `run_id` nič druhýkrát neodošle. `GET /v1/plans/runs/{run_id}` vráti výsledok. Po reštarte sa prerušený beh zmení na `unknown`.
+
+Toto API zatiaľ nie je overené na pilotnom zariadení. Automatické spúšťanie z uložených triggerov, limitované retry a kompenzácia sa doplnia v ďalšej časti ELYSIUM-466.
 
 ## Časovo obmedzený prístup
 
