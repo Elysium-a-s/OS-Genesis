@@ -43,6 +43,23 @@ void main() {
     expect(unknown.isStale, true);
   });
 
+  test('device keeps HA change time separate from Genesis receipt', () {
+    final device = GenesisDevice.fromJson({
+      'device_id': 'ha:light.living',
+      'name': 'Living',
+      'power': true,
+      'availability': 'online',
+      'observed_at': '2026-09-29T12:00:00Z',
+      'received_at': '2026-09-30T12:00:00Z',
+      'state_source': 'ha_snapshot',
+      'writable': true,
+    });
+    expect(device.observedAt, DateTime.utc(2026, 9, 29, 12));
+    expect(device.receivedAt, DateTime.utc(2026, 9, 30, 12));
+    expect(device.stateSource, 'ha_snapshot');
+    expect(device.isStale, false);
+  });
+
   test('typed client reads devices and sends a power command', () async {
     final calls = <http.Request>[];
     final client = MockClient((request) async {

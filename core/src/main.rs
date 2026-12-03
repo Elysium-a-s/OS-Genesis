@@ -2471,6 +2471,8 @@ mod tests {
             writable: true,
             power: Some(true),
             observed_at: Some("2026-09-30T09:05:00Z".to_owned()),
+            received_at: "2026-09-30T09:05:00Z".to_owned(),
+            state_source: ha::StateSource::HaSnapshot,
             availability: ha::Availability::Online,
         }
     }
@@ -2846,6 +2848,8 @@ mod tests {
             writable: true,
             power: Some(false),
             observed_at: Some("2026-09-30T09:05:00Z".to_owned()),
+            received_at: "2026-09-30T09:05:00Z".to_owned(),
+            state_source: ha::StateSource::HaSnapshot,
             availability: ha::Availability::Online,
         }
     }

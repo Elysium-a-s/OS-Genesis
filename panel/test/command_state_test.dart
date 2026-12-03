@@ -39,6 +39,8 @@ Map<String, dynamic> _device({
       'power': power,
       'availability': availability,
       'observed_at': '2026-09-30T09:05:00Z',
+      'received_at': '2026-09-30T09:06:00Z',
+      'state_source': 'ha_event',
       'writable': true,
       'area_id': 'ha:living_room',
       'area_name': 'Obývačka',
@@ -270,6 +272,7 @@ void main() {
     expect(find.text('Inventár sa v tomto behu ešte nenačítal.'), findsOneWidget);
     // Zariadenie sa netvári zapnuté ani vypnuté a ovládať sa nedá.
     expect(find.text('Stav zastaraný alebo neznámy'), findsOneWidget);
+    expect(find.text('Zdroj pozorovania: udalosť Home Assistant'), findsOneWidget);
     expect(tester.widget<Switch>(find.byType(Switch)).onChanged, isNull);
   });
 }

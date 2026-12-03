@@ -2279,8 +2279,8 @@ class _GenesisHomeState extends State<GenesisHome> {
     final state = stale
         ? 'Stav zastaraný alebo neznámy'
         : on
-            ? 'Zapnuté'
-            : 'Vypnuté';
+            ? 'HA hlási: zapnuté'
+            : 'HA hlási: vypnuté';
     final stateColor = stale
         ? ElysiumColors.caution
         : on
@@ -2321,6 +2321,22 @@ class _GenesisHomeState extends State<GenesisHome> {
                       const SizedBox(height: 8),
                       Text(
                         'Posledná zmena v HA: ${_formatMoment(device.observedAt!.toLocal())}',
+                        style: theme.textTheme.labelMedium,
+                      ),
+                    ],
+                    if (device.receivedAt != null) ...[
+                      const SizedBox(height: 8),
+                      Text(
+                        'Načítané v Genesis: ${_formatMoment(device.receivedAt!.toLocal())}',
+                        style: theme.textTheme.labelMedium,
+                      ),
+                    ],
+                    if (device.stateSource != null) ...[
+                      const SizedBox(height: 4),
+                      Text(
+                        device.stateSource == 'ha_event'
+                            ? 'Zdroj pozorovania: udalosť Home Assistant'
+                            : 'Zdroj pozorovania: snímka Home Assistant',
                         style: theme.textTheme.labelMedium,
                       ),
                     ],

@@ -1101,6 +1101,8 @@ mod tests {
             writable: true,
             power: Some(false),
             observed_at: None,
+            received_at: "2026-09-30T09:05:00Z".to_owned(),
+            state_source: crate::ha::StateSource::HaSnapshot,
             availability: Availability::Online,
         }
     }
