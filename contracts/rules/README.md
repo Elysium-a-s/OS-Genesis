@@ -16,16 +16,20 @@ the plan definition does not carry a reusable execution key. A failed step
 stops dependent steps. `compensate` means a request to consider a safe inverse,
 not permission to blindly repeat a physical action.
 
-`core/src/rule_plan.rs` now parses the v1 document and checks manual plans
-against the live HA power inventory, caller, role, conditions, confirmation
-policy and dependency order. This is a prerequisite for ELYSIUM-466, not an
-exposed execution endpoint; no plan action is sent yet.
+`core/src/rule_plan.rs` parses the v1 document and checks manual plans against
+the live HA power inventory, caller, role, conditions, confirmation policy and
+dependency order. `POST /v1/plans/run` accepts `{ "run_id": "run:...", "plan": {...} }`
+from a controlling member or owner and sends ordered steps through the existing
+HA command path. `GET /v1/plans/runs/{run_id}` returns the durable receipt. A
+run stops unless a step reaches `device_confirmed`; an uncertain result remains
+`unknown` and cannot be retried under the same run ID. The current executor
+accepts only manual triggers, boolean `power` steps and `on_failure: stop`.
+Automated trigger consumption, notifications and compensation remain disabled.
 
-`revision` changes when a plan is edited. A future executor should persist the
-exact revision used for each run. Trigger evaluation, scheduling, retries,
-compensation and physical device checks belong to later implementation stories
-ELYSIUM-465/466. Simulation belongs to ELYSIUM-467. No endpoint or automation
-is enabled by this contract alone.
+`revision` changes when a plan is edited. The runtime persists the exact
+revision for each run. Trigger evaluation and scheduling are separate from
+execution; compensation and physical device checks still need ELYSIUM-466
+pilot work. Simulation belongs to ELYSIUM-467.
 
 Validate from the repository root with
 `python3 -m unittest discover -s contracts/tests -v` after installing

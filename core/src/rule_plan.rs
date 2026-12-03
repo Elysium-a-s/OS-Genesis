@@ -178,6 +178,9 @@ pub fn validate(
         if step.requires_confirmation {
             return Err(Rejection::Confirmation);
         }
+        if step.on_failure != FailurePolicy::Stop {
+            return Err(Rejection::Contract);
+        }
         let item = device(devices, &step.device_id, &step.capability_id)?;
         if !item.writable || item.availability != Availability::Online {
             return Err(Rejection::Capability);
@@ -325,6 +328,7 @@ mod tests {
             value: Value::Bool(false),
         };
         plan.steps.swap(0, 1);
+        plan.steps[0].on_failure = FailurePolicy::Stop;
         let devices = [light("device:living-light"), light("device:living-tv")];
         assert_eq!(
             validate(&plan, "home:demo", &actor(), Role::Member, &devices),

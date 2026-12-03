@@ -25,6 +25,8 @@ use genesis_core::{
     ha_command::{self, ExecutionError},
     identity::{self, Role},
     ledger::{Actor, ActorType, CommandRequest, Ledger, LedgerError, Snapshot, Status},
+    plan_run,
+    rule_plan::{self, Plan, Rejection},
     rule_trigger::{self, RuleTrigger, Trigger},
     voice,
 };
@@ -232,6 +234,13 @@ struct NewCommand {
     correlation_id: String,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NewPlanRun {
+    run_id: String,
+    plan: Plan,
+}
+
 fn app(state: AppState) -> Router {
     let panel_dir = state.panel_dir.clone();
     let mut router = Router::new()
@@ -246,6 +255,8 @@ fn app(state: AppState) -> Router {
             axum::routing::post(register_rule_trigger),
         )
         .route("/v1/rule-fires", get(list_rule_fires))
+        .route("/v1/plans/run", axum::routing::post(run_manual_plan))
+        .route("/v1/plans/runs/{run_id}", get(get_plan_run))
         .route("/v1/diagnostics", get(diagnostics))
         .route(
             behavior_channel::DECISIONS_PATH,
@@ -642,6 +653,125 @@ async fn create_command(
     .await
     .map_err(map_execution_error)?;
     Ok(Json(snapshot))
+}
+
+fn map_plan_rejection(rejection: Rejection) -> StatusCode {
+    match rejection {
+        Rejection::ForeignHousehold | Rejection::Actor | Rejection::Role => StatusCode::FORBIDDEN,
+        Rejection::StaleState => StatusCode::CONFLICT,
+        _ => StatusCode::UNPROCESSABLE_ENTITY,
+    }
+}
+
+/// A manual run has an independent caller-supplied run ID. Its reservation is
+/// durable before the first command, and a repeated ID only returns that run.
+async fn run_manual_plan(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(input): Json<NewPlanRun>,
+) -> Result<Json<plan_run::RunReceipt>, StatusCode> {
+    let caller = principal(&headers, &state).await?;
+    if !caller.can_control_devices || input.plan.household_id != state.household_id {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let actor = Actor {
+        actor_type: ActorType::User,
+        actor_id: caller.actor_id,
+    };
+    let mut ledger = state.ledger.lock().await;
+    if plan_run::get(&ledger, &state.household_id, &input.run_id)
+        .map_err(map_ledger_error)?
+        .is_some()
+    {
+        let (receipt, _) =
+            plan_run::start(&ledger, &input.run_id, &input.plan).map_err(map_ledger_error)?;
+        return Ok(Json(receipt));
+    }
+    let devices = state.inventory.devices().await;
+    let order = rule_plan::validate(
+        &input.plan,
+        &state.household_id,
+        &actor,
+        caller.role,
+        &devices,
+    )
+    .map_err(map_plan_rejection)?;
+    if input
+        .plan
+        .steps
+        .iter()
+        .any(|step| state.sensitive_devices.contains(&step.device_id))
+    {
+        return Err(StatusCode::UNPROCESSABLE_ENTITY);
+    }
+    let ha_config = state
+        .ha_config
+        .as_ref()
+        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    let (_, created) =
+        plan_run::start(&ledger, &input.run_id, &input.plan).map_err(map_ledger_error)?;
+    if !created {
+        return plan_run::get(&ledger, &state.household_id, &input.run_id)
+            .map_err(map_ledger_error)?
+            .map(Json)
+            .ok_or(StatusCode::NOT_FOUND);
+    }
+    for index in order {
+        let step = &input.plan.steps[index];
+        let command_id = format!("cmd:{}", Uuid::new_v4());
+        plan_run::reserve_step(&ledger, &input.run_id, &step.step_id, &command_id)
+            .map_err(map_ledger_error)?;
+        let request = CommandRequest {
+            household_id: state.household_id.clone(),
+            command_id,
+            device_id: step.device_id.clone(),
+            capability_id: step.capability_id.clone(),
+            value: step.value.clone(),
+            actor: actor.clone(),
+            idempotency_key: format!("plan:step:{}", Uuid::new_v4()),
+            correlation_id: input.run_id.clone(),
+        };
+        let outcome =
+            ha_command::run_power_command(ha_config, &state.inventory, &mut ledger, request).await;
+        let status = match outcome {
+            Ok(snapshot) => snapshot.status,
+            Err(error) => {
+                tracing::warn!(%error, run_id = %input.run_id, step_id = %step.step_id, "plan step outcome cannot be proven");
+                Status::Unknown
+            }
+        };
+        plan_run::settle_step(&ledger, &input.run_id, &step.step_id, status.clone())
+            .map_err(map_ledger_error)?;
+        if status != Status::DeviceConfirmed {
+            let run_state = if status == Status::Failed {
+                "failed"
+            } else {
+                "unknown"
+            };
+            return plan_run::finish(&ledger, &input.run_id, run_state)
+                .map(Json)
+                .map_err(map_ledger_error);
+        }
+    }
+    plan_run::finish(&ledger, &input.run_id, "completed")
+        .map(Json)
+        .map_err(map_ledger_error)
+}
+
+async fn get_plan_run(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(run_id): Path<String>,
+) -> Result<Json<plan_run::RunReceipt>, StatusCode> {
+    let caller = principal(&headers, &state).await?;
+    if !caller.can_control_devices {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let ledger = state.ledger.lock().await;
+    plan_run::get(&ledger, &state.household_id, &run_id)
+        .map_err(map_ledger_error)?
+        .map(Json)
+        .ok_or(StatusCode::NOT_FOUND)
 }
 
 /// Maximálna dĺžka prepisu. Hlasový povel je krátky; dlhší text je chyba
@@ -1540,6 +1670,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     )? {
         tracing::warn!(%command_id, "command adopted as unknown after a restart");
     }
+    let interrupted_runs = plan_run::adopt_interrupted(&*ledger.lock().await)?;
+    if interrupted_runs > 0 {
+        tracing::warn!(
+            interrupted_runs,
+            "plan runs adopted as unknown after a restart"
+        );
+    }
 
     let inventory = Inventory::new();
     tokio::spawn(rule_trigger_sweeper(
@@ -1628,7 +1765,9 @@ mod tests {
         body::{to_bytes, Body},
         http::{Request, StatusCode},
     };
+    use futures_util::{SinkExt, StreamExt};
     use genesis_core::behavior_decision::BehaviorDecision;
+    use tokio_tungstenite::{accept_async, tungstenite::Message};
     use tower::ServiceExt;
 
     fn test_state(read_token: Option<String>) -> AppState {
@@ -2229,6 +2368,200 @@ mod tests {
             status,
             serde_json::from_slice(&bytes).unwrap_or(Value::Null),
         )
+    }
+
+    #[tokio::test]
+    async fn manual_plan_confirms_one_step_and_replay_sends_nothing() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = accept_async(stream).await.unwrap();
+            socket
+                .send(Message::Text(
+                    serde_json::json!({"type":"auth_required"})
+                        .to_string()
+                        .into(),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(
+                serde_json::from_str::<Value>(
+                    socket.next().await.unwrap().unwrap().to_text().unwrap()
+                )
+                .unwrap()["type"],
+                "auth"
+            );
+            socket
+                .send(Message::Text(
+                    serde_json::json!({"type":"auth_ok"}).to_string().into(),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(
+                serde_json::from_str::<Value>(
+                    socket.next().await.unwrap().unwrap().to_text().unwrap()
+                )
+                .unwrap()["type"],
+                "subscribe_events"
+            );
+            socket
+                .send(Message::Text(
+                    serde_json::json!({"id":1,"type":"result","success":true})
+                        .to_string()
+                        .into(),
+                ))
+                .await
+                .unwrap();
+            let command: Value =
+                serde_json::from_str(socket.next().await.unwrap().unwrap().to_text().unwrap())
+                    .unwrap();
+            assert_eq!(command["service"], "turn_off");
+            socket.send(Message::Text(serde_json::json!({"id":1,"type":"event","event":{"context":{"id":"ctx-plan"},"data":{"entity_id":"light.living","new_state":{"state":"off"}}}}).to_string().into())).await.unwrap();
+            socket.send(Message::Text(serde_json::json!({"id":2,"type":"result","success":true,"result":{"context":{"id":"ctx-plan"},"response":null}}).to_string().into())).await.unwrap();
+        });
+        let mut state = test_state(None);
+        state.write_token = Some("o".repeat(32));
+        state.inventory = Inventory::with(vec![pilot_light("ha:light.living", "Light")]);
+        state.ha_config = Some(HaConfig {
+            websocket_url: format!("ws://{address}/api/websocket"),
+            token: "test-token".into(),
+        });
+        let body = serde_json::json!({
+            "run_id": "run:one",
+            "plan": {
+                "schema_version":"1.0", "kind":"rule_plan", "household_id":"pilot-home",
+                "plan_id":"plan:one", "revision":1,
+                "actor":{"actor_type":"user","actor_id":"pilot-owner"},
+                "trigger":{"type":"manual"}, "conditions":[],
+                "steps":[{"step_id":"step:one","device_id":"ha:light.living","capability_id":"power",
+                    "operation":"set","value":false,"depends_on":[],"required_role":"member",
+                    "requires_confirmation":false,"on_failure":"stop"}]
+            }
+        }).to_string();
+        let token = "o".repeat(32);
+        let (created, first) = call(
+            state.clone(),
+            "POST",
+            "/v1/plans/run",
+            Some(&token),
+            Some(body.clone()),
+        )
+        .await;
+        assert_eq!(created, StatusCode::OK);
+        assert_eq!(first["state"], "completed");
+        assert_eq!(first["steps"][0]["outcome"], "device_confirmed");
+        server.await.unwrap();
+        let (again, duplicate) = call(
+            state.clone(),
+            "POST",
+            "/v1/plans/run",
+            Some(&token),
+            Some(body),
+        )
+        .await;
+        assert_eq!(again, StatusCode::OK);
+        assert_eq!(duplicate, first);
+        let (found, receipt) =
+            call(state, "GET", "/v1/plans/runs/run:one", Some(&token), None).await;
+        assert_eq!(found, StatusCode::OK);
+        assert_eq!(receipt, first);
+    }
+
+    #[tokio::test]
+    async fn failed_first_step_stops_dependent_step() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = accept_async(stream).await.unwrap();
+            socket
+                .send(Message::Text(
+                    serde_json::json!({"type":"auth_required"})
+                        .to_string()
+                        .into(),
+                ))
+                .await
+                .unwrap();
+            socket.next().await.unwrap().unwrap();
+            socket
+                .send(Message::Text(
+                    serde_json::json!({"type":"auth_ok"}).to_string().into(),
+                ))
+                .await
+                .unwrap();
+            socket.next().await.unwrap().unwrap();
+            socket
+                .send(Message::Text(
+                    serde_json::json!({"id":1,"type":"result","success":true})
+                        .to_string()
+                        .into(),
+                ))
+                .await
+                .unwrap();
+            let command: Value =
+                serde_json::from_str(socket.next().await.unwrap().unwrap().to_text().unwrap())
+                    .unwrap();
+            assert_eq!(command["target"]["entity_id"], "light.living");
+            socket
+                .send(Message::Text(
+                    serde_json::json!({"id":2,"type":"result","success":false})
+                        .to_string()
+                        .into(),
+                ))
+                .await
+                .unwrap();
+        });
+        let mut state = test_state(None);
+        state.write_token = Some("o".repeat(32));
+        state.inventory = Inventory::with(vec![
+            pilot_light("ha:light.living", "Light"),
+            pilot_light("ha:light.other", "Other"),
+        ]);
+        state.ha_config = Some(HaConfig {
+            websocket_url: format!("ws://{address}/api/websocket"),
+            token: "test-token".into(),
+        });
+        let body = serde_json::json!({
+            "run_id": "run:fail", "plan": {
+                "schema_version":"1.0", "kind":"rule_plan", "household_id":"pilot-home",
+                "plan_id":"plan:two", "revision":1,
+                "actor":{"actor_type":"user","actor_id":"pilot-owner"},
+                "trigger":{"type":"manual"}, "conditions":[],
+                "steps":[
+                    {"step_id":"step:first","device_id":"ha:light.living","capability_id":"power",
+                     "operation":"set","value":false,"depends_on":[],"required_role":"member",
+                     "requires_confirmation":false,"on_failure":"stop"},
+                    {"step_id":"step:second","device_id":"ha:light.other","capability_id":"power",
+                     "operation":"set","value":false,"depends_on":["step:first"],"required_role":"member",
+                     "requires_confirmation":false,"on_failure":"stop"}
+                ]
+            }
+        }).to_string();
+        let token = "o".repeat(32);
+        let (status, receipt) = call(
+            state.clone(),
+            "POST",
+            "/v1/plans/run",
+            Some(&token),
+            Some(body),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(receipt["state"], "failed");
+        assert_eq!(receipt["steps"].as_array().unwrap().len(), 1);
+        assert_eq!(receipt["steps"][0]["outcome"], "failed");
+        server.await.unwrap();
+        assert_eq!(
+            state
+                .ledger
+                .lock()
+                .await
+                .recent("pilot-home", 10)
+                .unwrap()
+                .len(),
+            1
+        );
     }
 
     #[tokio::test]
