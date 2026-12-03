@@ -9,8 +9,15 @@ use serde_json::Value;
 use crate::{
     ha::{Availability, Device},
     identity::Role,
-    ledger::Actor,
+    ledger::{Actor, ActorType},
 };
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlanActor {
+    pub actor_type: ActorType,
+    pub actor_id: String,
+}
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -20,7 +27,7 @@ pub struct Plan {
     pub household_id: String,
     pub plan_id: String,
     pub revision: u64,
-    pub actor: Actor,
+    pub actor: PlanActor,
     pub trigger: Trigger,
     pub conditions: Vec<Condition>,
     pub steps: Vec<Step>,
@@ -178,6 +185,9 @@ pub fn validate(
         if step.requires_confirmation {
             return Err(Rejection::Confirmation);
         }
+        if step.on_failure != FailurePolicy::Stop {
+            return Err(Rejection::Contract);
+        }
         let item = device(devices, &step.device_id, &step.capability_id)?;
         if !item.writable || item.availability != Availability::Online {
             return Err(Rejection::Capability);
@@ -218,7 +228,6 @@ pub fn validate(
 mod tests {
     use super::*;
     use crate::ha::StateSource;
-    use crate::ledger::ActorType;
 
     fn light(id: &str) -> Device {
         Device {
@@ -277,6 +286,13 @@ mod tests {
     }
 
     #[test]
+    fn actor_cannot_carry_unreviewed_fields() {
+        let mut raw = serde_json::to_value(plan()).unwrap();
+        raw["actor"]["role"] = Value::String("owner".into());
+        assert!(serde_json::from_value::<Plan>(raw).is_err());
+    }
+
+    #[test]
     fn confirmation_and_missing_device_fail_closed() {
         let mut plan = plan();
         plan.steps[0].requires_confirmation = true;
@@ -325,6 +341,7 @@ mod tests {
             value: Value::Bool(false),
         };
         plan.steps.swap(0, 1);
+        plan.steps[0].on_failure = FailurePolicy::Stop;
         let devices = [light("device:living-light"), light("device:living-tv")];
         assert_eq!(
             validate(&plan, "home:demo", &actor(), Role::Member, &devices),
