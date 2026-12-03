@@ -8,5 +8,6 @@ pub mod identity;
 pub mod ledger;
 pub mod plan_run;
 pub mod rule_plan;
+pub mod rule_simulation;
 pub mod rule_trigger;
 pub mod voice;

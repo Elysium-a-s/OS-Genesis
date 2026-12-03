@@ -14,6 +14,7 @@ Celý stav Genesis je **jeden SQLite súbor** — v Home Assistant app `/data/ge
 | Vydané kreditívy | Kto má prístup; ich strata znamená nové párovanie pre všetkých |
 | Triggery pravidiel a ich výskyty | Po obnove sa jednorazový časový trigger nesmie zaznamenať druhýkrát |
 | Behy plánov a rezervované kroky | Prerušený beh sa nesmie automaticky odoslať druhýkrát |
+| História externých HA zmien | Podklad na opakovateľnú simuláciu pravidiel a konfliktov |
 
 Konfigurácia (tokeny, HA adresa) v súbore nie je — tá žije v prostredí, respektíve v možnostiach app. Záloha databázy teda **neobsahuje** bootstrap tokeny ani HA token.
 
@@ -46,6 +47,8 @@ Databáza si pamätá verziu schémy v `PRAGMA user_version`. Pred aktualizácio
 Schéma v2 pridáva triggery a ich trvalé výskyty. Starší core so schémou v1 ju zámerne odmietne otvoriť; rollback vyžaduje zálohu pred aktualizáciou.
 
 Schéma v3 pridáva behy plánov a ich rezervované kroky. Prerušený beh sa po štarte označí `unknown`; opakovanie rovnakého `run_id` vráti pôvodný záznam bez ďalšieho povelu.
+
+Schéma v4 pridáva históriu externých HA zmien pre simulátor. Staré udalosti sa spätne nedopĺňajú; rollback na v3 vyžaduje zálohu pred aktualizáciou.
 
 ## Rollback
 
