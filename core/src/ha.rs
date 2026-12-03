@@ -4,7 +4,7 @@ use std::{
     time::Duration,
 };
 
-use chrono::Utc;
+use chrono::{SecondsFormat, Utc};
 use futures_util::{SinkExt, StreamExt};
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -33,7 +33,7 @@ impl Inventory {
     async fn replace(&self, states: &[Value]) {
         let mut devices = BTreeMap::new();
         for state in states {
-            if let Some(device) = map_state(state) {
+            if let Some(device) = map_state_with_source(state, StateSource::HaSnapshot) {
                 devices.insert(device.device_id.clone(), device);
             }
         }
@@ -56,7 +56,7 @@ impl Inventory {
                 devices.remove(&format!("ha:{entity_id}"));
             }
             Some(state) => {
-                if let Some(device) = map_state(state) {
+                if let Some(device) = map_state_with_source(state, StateSource::HaEvent) {
                     devices.insert(device.device_id.clone(), device);
                 }
             }
@@ -99,6 +99,14 @@ pub enum Availability {
     Unknown,
 }
 
+/// Ako sa posledný známy stav dostal do Genesis. Neurčuje, kto zmenu vyvolal.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StateSource {
+    HaSnapshot,
+    HaEvent,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct Device {
     pub device_id: String,
@@ -110,6 +118,9 @@ pub struct Device {
     pub writable: bool,
     pub power: Option<bool>,
     pub observed_at: Option<String>,
+    /// Čas prijatia v Genesis; `observed_at` je čas poslednej zmeny v HA.
+    pub received_at: String,
+    pub state_source: StateSource,
     pub availability: Availability,
 }
 
@@ -560,7 +571,12 @@ fn supported_entity(entity_id: &str) -> bool {
     entity_id.starts_with("light.") || entity_id.starts_with("switch.")
 }
 
+#[cfg(test)]
 fn map_state(state: &Value) -> Option<Device> {
+    map_state_with_source(state, StateSource::HaSnapshot)
+}
+
+fn map_state_with_source(state: &Value, source: StateSource) -> Option<Device> {
     let entity_id = state.get("entity_id")?.as_str()?;
     if !supported_entity(entity_id) {
         return None;
@@ -590,6 +606,8 @@ fn map_state(state: &Value) -> Option<Device> {
             .get("last_updated")
             .and_then(Value::as_str)
             .map(str::to_owned),
+        received_at: Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true),
+        state_source: source,
         availability,
     })
 }
@@ -687,10 +705,30 @@ mod tests {
         assert_eq!(light.device_id, "ha:light.living");
         assert_eq!(light.power, Some(true));
         assert_eq!(light.capability_id, "power");
+        assert_eq!(light.state_source, StateSource::HaSnapshot);
+        assert!(chrono::DateTime::parse_from_rfc3339(&light.received_at).is_ok());
         let unknown = map_state(&json!({"entity_id":"switch.plug","state":"unavailable"})).unwrap();
         assert_eq!(unknown.power, None);
         assert_eq!(unknown.availability, Availability::Offline);
         assert!(map_state(&json!({"entity_id":"sensor.temperature","state":"20"})).is_none());
+    }
+
+    #[tokio::test]
+    async fn an_ha_event_has_its_own_receipt_source_and_disconnect_is_unknown() {
+        let inventory = Inventory::new();
+        inventory.replace(&[json!({"entity_id":"light.living","state":"off","last_updated":"2026-09-30T09:05:00Z"})]).await;
+        let first = inventory.devices().await.remove(0);
+        assert_eq!(first.state_source, StateSource::HaSnapshot);
+        inventory.apply_event(&json!({"event":{"data":{"entity_id":"light.living","new_state":{"entity_id":"light.living","state":"on","last_updated":"2026-09-30T09:06:00Z"}}}})).await;
+        let changed = inventory.devices().await.remove(0);
+        assert_eq!(changed.state_source, StateSource::HaEvent);
+        assert_eq!(changed.power, Some(true));
+        assert_eq!(changed.observed_at.as_deref(), Some("2026-09-30T09:06:00Z"));
+        inventory.mark_unknown().await;
+        let disconnected = inventory.devices().await.remove(0);
+        assert_eq!(disconnected.availability, Availability::Unknown);
+        assert_eq!(disconnected.power, None);
+        assert_eq!(disconnected.received_at, changed.received_at);
     }
 
     #[test]

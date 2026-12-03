@@ -32,6 +32,8 @@ class GenesisDevice {
     required this.availability,
     required this.observedAt,
     required this.writable,
+    this.receivedAt,
+    this.stateSource,
     this.areaId,
     this.areaName,
   });
@@ -41,6 +43,10 @@ class GenesisDevice {
   final bool? power;
   final String availability;
   final DateTime? observedAt;
+  /// Posledné prijatie stavu v Genesis, odlišné od času zmeny v HA.
+  final DateTime? receivedAt;
+  /// `ha_snapshot` alebo `ha_event`; nehovorí, kto akciu vyvolal.
+  final String? stateSource;
   final bool writable;
 
   /// Miestnosť podľa Home Assistanta. Chýba, keď zariadenie žiadnu nemá — je to
@@ -54,6 +60,8 @@ class GenesisDevice {
         power: json['power'] as bool?,
         availability: json['availability'] as String,
         observedAt: DateTime.tryParse(json['observed_at'] as String? ?? ''),
+        receivedAt: DateTime.tryParse(json['received_at'] as String? ?? ''),
+        stateSource: json['state_source'] as String?,
         writable: json['writable'] as bool? ?? false,
         areaId: json['area_id'] as String?,
         areaName: json['area_name'] as String?,

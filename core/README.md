@@ -48,6 +48,8 @@ GENESIS_BIND_ADDR=127.0.0.1:8081 GENESIS_LOG=genesis_core=debug cargo run
 
 Ak sú nastavené obe HA premenné, core sa autentifikuje cez WebSocket, načíta svetlá a zásuvky a po odpojení sa opäť pripája. Podrobnosti a limity sú v [adaptéri](../adapters/home-assistant/README.md). Inventár čítajte s hlavičkou `Authorization: Bearer <GENESIS_READ_TOKEN>` na `GET /v1/devices`; token poskytujte bezpečným klientom, neukladajte ho do repozitára. Inventár vracia iba lokálny snapshot.
 
+Každé zariadenie má `observed_at` (čas poslednej zmeny podľa HA), `received_at` (kedy Genesis prijal snímku alebo udalosť) a `state_source` (`ha_snapshot`/`ha_event`). Starý `observed_at` sám osebe neznamená neaktuálny stav: svetlo sa nemuselo zmeniť celé dni, hoci ho Genesis práve načítal. Po strate HA spojenia sa dostupnosť zmení na `unknown` a hodnota sa nesmie vydávať za aktuálnu; posledný čas prijatia zostáva ako história. Zdroj pozorovania neurčuje aktéra zmeny ani nepotvrdzuje fyzický účinok vlastného povelu — ten dokazuje iba execution ledger.
+
 ## Execution ledger
 
 `core/src/ledger.rs` je interný modul pripravený pre budúci HA adaptér. `accept` atomicky uloží povel a prvú auditnú udalosť. Unikátny `(household_id, idempotency_key)` v SQLite zabezpečuje, že opakovanie rovnakého zámeru vráti pôvodný povel; iný zámer s rovnakým kľúčom je konflikt. Duplicita nevytvára ďalšiu udalosť ani nové ID povelu. `transition` atomicky uloží nový snapshot a auditnú udalosť s aktérom, UTC časom, korelačným ID a idempotency key. `sent` neznamená potvrdenie. `provider_confirmed` vyžaduje provider ack; `device_confirmed` vyžaduje pozorovanie zariadenia. Po `unknown` nie je povolený opätovný prechod do `sent`; neskorší dôkaz môže výsledok zosúladiť.
