@@ -15,7 +15,7 @@ use axum::{
     routing::get,
     Json, Router,
 };
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use genesis_core::{
     backup,
     behavior_channel::{self, BehaviorChannel, SignedRequest},
@@ -27,6 +27,7 @@ use genesis_core::{
     ledger::{Actor, ActorType, CommandRequest, Ledger, LedgerError, Snapshot, Status},
     plan_run,
     rule_plan::{self, Plan, Rejection},
+    rule_simulation,
     rule_trigger::{self, RuleTrigger, Trigger},
     voice,
 };
@@ -255,6 +256,7 @@ fn app(state: AppState) -> Router {
             axum::routing::post(register_rule_trigger),
         )
         .route("/v1/rule-fires", get(list_rule_fires))
+        .route("/v1/plans/simulate", axum::routing::post(simulate_rules))
         .route("/v1/plans/run", axum::routing::post(run_manual_plan))
         .route("/v1/plans/runs/{run_id}", get(get_plan_run))
         .route("/v1/diagnostics", get(diagnostics))
@@ -1252,6 +1254,40 @@ async fn list_rule_fires(
         .map_err(map_ledger_error)
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SimulationRequest {
+    household_id: String,
+    from: String,
+    to: String,
+    plans: Vec<Plan>,
+}
+
+async fn simulate_rules(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(input): Json<SimulationRequest>,
+) -> Result<Json<rule_simulation::Simulation>, StatusCode> {
+    household_owner(&headers, &state).await?;
+    if input.household_id != state.household_id {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let parse_time = |raw: &str| {
+        if !raw.ends_with('Z') {
+            return Err(StatusCode::UNPROCESSABLE_ENTITY);
+        }
+        DateTime::parse_from_rfc3339(raw)
+            .map(|at| at.with_timezone(&Utc))
+            .map_err(|_| StatusCode::UNPROCESSABLE_ENTITY)
+    };
+    let from = parse_time(&input.from)?;
+    let to = parse_time(&input.to)?;
+    let ledger = state.ledger.lock().await;
+    rule_simulation::simulate(&ledger, &state.household_id, &input.plans, from, to)
+        .map(Json)
+        .map_err(map_ledger_error)
+}
+
 #[derive(Serialize)]
 struct Diagnostics {
     unit: UnitDiagnostics,
@@ -1608,7 +1644,23 @@ async fn rule_state_listener(
             occurrence_key: change.context_id.as_deref(),
             origin,
         };
-        match rule_trigger::state_changed(&ledger, observed, Utc::now()) {
+        let now = Utc::now();
+        if origin == rule_trigger::EventOrigin::External {
+            if let Some(context_id) = change.context_id.as_deref() {
+                if let Err(error) = rule_simulation::record_external(
+                    &ledger,
+                    &household_id,
+                    context_id,
+                    &change.device_id,
+                    change.old_value,
+                    change.new_value,
+                    now,
+                ) {
+                    tracing::warn!(%error, "recording external HA change for simulation failed");
+                }
+            }
+        }
+        match rule_trigger::state_changed(&ledger, observed, now) {
             Ok(fires) => {
                 for fire in fires {
                     tracing::info!(plan_id = %fire.plan_id, revision = fire.revision, "state rule trigger claimed; no device action sent");
@@ -2466,6 +2518,68 @@ mod tests {
             call(state, "GET", "/v1/plans/runs/run:one", Some(&token), None).await;
         assert_eq!(found, StatusCode::OK);
         assert_eq!(receipt, first);
+    }
+
+    #[tokio::test]
+    async fn simulation_reports_conflict_without_sending_a_command() {
+        let mut state = test_state(None);
+        state.write_token = Some("o".repeat(32));
+        state.guest_token = Some("g".repeat(32));
+        let moment = DateTime::parse_from_rfc3339("2026-12-03T19:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        rule_simulation::record_external(
+            &*state.ledger.lock().await,
+            "pilot-home",
+            "ctx:external",
+            "ha:switch.motion",
+            Some(false),
+            true,
+            moment,
+        )
+        .unwrap();
+        let plan = |id: &str, actor: &str, value: bool| {
+            serde_json::json!({
+                "schema_version":"1.0", "kind":"rule_plan", "household_id":"pilot-home",
+                "plan_id":id, "revision":1, "actor":{"actor_type":"user","actor_id":actor},
+                "trigger":{"type":"device_state","device_id":"ha:switch.motion","capability_id":"power","value":true},
+                "conditions":[], "steps":[{"step_id":"step:light","device_id":"ha:light.living",
+                    "capability_id":"power","operation":"set","value":value,"depends_on":[],
+                    "required_role":"member","requires_confirmation":false,"on_failure":"stop"}]
+            })
+        };
+        let body = serde_json::json!({
+            "household_id":"pilot-home", "from":"2026-12-03T19:00:00Z", "to":"2026-12-03T19:00:00Z",
+            "plans":[plan("plan:on", "user:alice", true), plan("plan:off", "user:bob", false)]
+        })
+        .to_string();
+        let (guest, _) = call(
+            state.clone(),
+            "POST",
+            "/v1/plans/simulate",
+            Some(&"g".repeat(32)),
+            Some(body.clone()),
+        )
+        .await;
+        assert_eq!(guest, StatusCode::FORBIDDEN);
+        let (status, result) = call(
+            state.clone(),
+            "POST",
+            "/v1/plans/simulate",
+            Some(&"o".repeat(32)),
+            Some(body),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(result["conflicts"].as_array().unwrap().len(), 1);
+        assert_eq!(result["conflicts"][0]["sides"][0]["actor_id"], "user:alice");
+        assert!(state
+            .ledger
+            .lock()
+            .await
+            .recent("pilot-home", 10)
+            .unwrap()
+            .is_empty());
     }
 
     #[tokio::test]

@@ -68,7 +68,13 @@ Výskyt **nie je vykonanie plánu ani povelu**. Zatiaľ sa iba uloží a vypíš
 
 `POST /v1/plans/run` prijíma `run_id` a v1 `plan` pre manuálny trigger. Skontroluje autentifikovaného volajúceho, domácnosť, živý HA inventár, typ `power`, podmienky a poradie závislostí. Nepodporované potvrdenie, citlivé zariadenie, `notify` a `compensate` odmietne pred prvým povelom. Pred odoslaním založí trvalý beh a rezervuje každý krok. Pokračuje len po `device_confirmed`; `provider_confirmed` alebo neistý výsledok zastaví beh ako `unknown`. Rovnaké `run_id` nič druhýkrát neodošle. `GET /v1/plans/runs/{run_id}` vráti výsledok. Po reštarte sa prerušený beh zmení na `unknown`.
 
-Toto API zatiaľ nie je overené na pilotnom zariadení. Automatické spúšťanie z uložených triggerov, limitované retry a kompenzácia sa doplnia v ďalšej časti ELYSIUM-466.
+Toto API zatiaľ nie je overené na pilotnom zariadení. Automatické spúšťanie z uložených triggerov, limitované retry a kompenzácia sú sledované v ELYSIUM-503.
+
+## Simulácia konfliktov pravidiel (ELYSIUM-467)
+
+`POST /v1/plans/simulate` je owner-only náhľad nad lokálne uloženými **externými** HA zmenami stavu. Telo má `household_id`, UTC hranice `from`/`to` a pole najviac 32 v1 `plans`. Pre pravidlá s časovým alebo stavovým triggerom bez podmienok spočíta navrhované boolean `power` kroky. Ak dve pravidlá pri tej istej udalosti navrhujú opačnú hodnotu na tom istom zariadení, odpoveď uvedie príčinu, čas, plán a aktéra na oboch stranách. Simulácia neposiela povely a nemení ledger povelov.
+
+História sa zbiera až od schémy v4; staré HA udalosti sa spätne nedopĺňajú. Chýbajúci alebo neistý pôvod sa nezapisuje ako externá udalosť. Okno má najviac 30 dní a pri viac než 1000 udalostiach sa požiadavka odmietne, aby neúplný výsledok nevyzeral ako bezkonfliktný. Podmienky, závislosti a fyzický pilotný test ešte nie sú simulované, preto je výsledok zatiaľ náhľad kandidátnych konfliktov.
 
 ## Časovo obmedzený prístup
 
