@@ -28,7 +28,9 @@ pub(crate) const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS rule_triggers (
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Trigger {
-    At { at: String },
+    At {
+        at: String,
+    },
     DeviceState {
         device_id: String,
         capability_id: String,
@@ -108,14 +110,19 @@ pub fn register(ledger: &Ledger, rule: &RuleTrigger) -> Result<(), LedgerError> 
         }
     }
     let serialized = serde_json::to_string(&rule.trigger)?;
-    let existing: Option<(i64, String)> = ledger.connection().query_row(
-        "SELECT revision, trigger_json FROM rule_triggers
+    let existing: Option<(i64, String)> = ledger
+        .connection()
+        .query_row(
+            "SELECT revision, trigger_json FROM rule_triggers
          WHERE household_id = ?1 AND plan_id = ?2",
-        params![&rule.household_id, &rule.plan_id],
-        |row| Ok((row.get(0)?, row.get(1)?)),
-    ).optional()?;
+            params![&rule.household_id, &rule.plan_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
     if let Some((revision, previous)) = existing {
-        if revision > rule.revision as i64 || (revision == rule.revision as i64 && previous != serialized) {
+        if revision > rule.revision as i64
+            || (revision == rule.revision as i64 && previous != serialized)
+        {
             return Err(LedgerError::Invalid("rule trigger revision"));
         }
         if revision == rule.revision as i64 {
@@ -128,7 +135,12 @@ pub fn register(ledger: &Ledger, rule: &RuleTrigger) -> Result<(), LedgerError> 
          ON CONFLICT(household_id, plan_id) DO UPDATE SET
            revision = excluded.revision, trigger_json = excluded.trigger_json
          WHERE excluded.revision > rule_triggers.revision",
-        params![&rule.household_id, &rule.plan_id, rule.revision as i64, serialized],
+        params![
+            &rule.household_id,
+            &rule.plan_id,
+            rule.revision as i64,
+            serialized
+        ],
     )?;
     Ok(())
 }
@@ -138,7 +150,11 @@ fn active(ledger: &Ledger, household_id: &str) -> Result<Vec<RuleTrigger>, Ledge
         "SELECT plan_id, revision, trigger_json FROM rule_triggers WHERE household_id = ?1",
     )?;
     let rows = statement.query_map([household_id], |row| {
-        Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?, row.get::<_, String>(2)?))
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, i64>(1)?,
+            row.get::<_, String>(2)?,
+        ))
     })?;
     let mut rules = Vec::new();
     for row in rows {
@@ -164,7 +180,13 @@ fn claim(
         "INSERT OR IGNORE INTO rule_fires
          (household_id, plan_id, revision, occurrence_key, claimed_at)
          VALUES (?1, ?2, ?3, ?4, ?5)",
-        params![&rule.household_id, &rule.plan_id, rule.revision as i64, occurrence_key, &claimed_at],
+        params![
+            &rule.household_id,
+            &rule.plan_id,
+            rule.revision as i64,
+            occurrence_key,
+            &claimed_at
+        ],
     )?;
     Ok((changed == 1).then(|| Fire {
         household_id: rule.household_id.clone(),
@@ -252,7 +274,8 @@ pub fn recent_fires(ledger: &Ledger, household_id: &str) -> Result<Vec<Fire>, Le
             claimed_at: row.get(3)?,
         })
     })?;
-    rows.collect::<Result<Vec<_>, _>>().map_err(LedgerError::from)
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(LedgerError::from)
 }
 
 #[cfg(test)]
@@ -269,13 +292,16 @@ mod tests {
             household_id: "home:one".to_owned(),
             plan_id: "plan:night".to_owned(),
             revision: 1,
-            trigger: Trigger::At { at: at(20).to_rfc3339_opts(SecondsFormat::Secs, true) },
+            trigger: Trigger::At {
+                at: at(20).to_rfc3339_opts(SecondsFormat::Secs, true),
+            },
         }
     }
 
     #[test]
     fn time_trigger_is_claimed_once_even_after_restart() {
-        let path = std::env::temp_dir().join(format!("genesis-rule-{}.sqlite3", uuid::Uuid::new_v4()));
+        let path =
+            std::env::temp_dir().join(format!("genesis-rule-{}.sqlite3", uuid::Uuid::new_v4()));
         {
             let ledger = Ledger::open(&path).unwrap();
             register(&ledger, &time_rule()).unwrap();
@@ -296,16 +322,20 @@ mod tests {
     #[test]
     fn state_trigger_requires_known_external_transition_and_deduplicates() {
         let ledger = Ledger::open(":memory:").unwrap();
-        register(&ledger, &RuleTrigger {
-            household_id: "home:one".to_owned(),
-            plan_id: "plan:light".to_owned(),
-            revision: 1,
-            trigger: Trigger::DeviceState {
-                device_id: "ha:light.living".to_owned(),
-                capability_id: "power".to_owned(),
-                value: true,
+        register(
+            &ledger,
+            &RuleTrigger {
+                household_id: "home:one".to_owned(),
+                plan_id: "plan:light".to_owned(),
+                revision: 1,
+                trigger: Trigger::DeviceState {
+                    device_id: "ha:light.living".to_owned(),
+                    capability_id: "power".to_owned(),
+                    value: true,
+                },
             },
-        }).unwrap();
+        )
+        .unwrap();
         let change = |origin, old_value, occurrence_key| StateChange {
             household_id: "home:one",
             device_id: "ha:light.living",
@@ -315,12 +345,51 @@ mod tests {
             occurrence_key,
             origin,
         };
-        assert!(state_changed(&ledger, change(EventOrigin::Unclassified, Some(false), Some("ctx:1")), at(20)).unwrap().is_empty());
-        assert!(state_changed(&ledger, change(EventOrigin::GenesisCommand, Some(false), Some("ctx:1")), at(20)).unwrap().is_empty());
-        assert!(state_changed(&ledger, change(EventOrigin::External, None, Some("ctx:1")), at(20)).unwrap().is_empty());
-        assert!(state_changed(&ledger, change(EventOrigin::External, Some(false), None), at(20)).unwrap().is_empty());
-        assert_eq!(state_changed(&ledger, change(EventOrigin::External, Some(false), Some("ctx:1")), at(20)).unwrap().len(), 1);
-        assert!(state_changed(&ledger, change(EventOrigin::External, Some(false), Some("ctx:1")), at(21)).unwrap().is_empty());
+        assert!(state_changed(
+            &ledger,
+            change(EventOrigin::Unclassified, Some(false), Some("ctx:1")),
+            at(20)
+        )
+        .unwrap()
+        .is_empty());
+        assert!(state_changed(
+            &ledger,
+            change(EventOrigin::GenesisCommand, Some(false), Some("ctx:1")),
+            at(20)
+        )
+        .unwrap()
+        .is_empty());
+        assert!(state_changed(
+            &ledger,
+            change(EventOrigin::External, None, Some("ctx:1")),
+            at(20)
+        )
+        .unwrap()
+        .is_empty());
+        assert!(state_changed(
+            &ledger,
+            change(EventOrigin::External, Some(false), None),
+            at(20)
+        )
+        .unwrap()
+        .is_empty());
+        assert_eq!(
+            state_changed(
+                &ledger,
+                change(EventOrigin::External, Some(false), Some("ctx:1")),
+                at(20)
+            )
+            .unwrap()
+            .len(),
+            1
+        );
+        assert!(state_changed(
+            &ledger,
+            change(EventOrigin::External, Some(false), Some("ctx:1")),
+            at(21)
+        )
+        .unwrap()
+        .is_empty());
         assert_eq!(fire_count(&ledger, "home:one").unwrap(), 1);
     }
 
@@ -331,7 +400,9 @@ mod tests {
         rule.revision = 2;
         register(&ledger, &rule).unwrap();
         register(&ledger, &rule).unwrap();
-        rule.trigger = Trigger::At { at: at(19).to_rfc3339_opts(SecondsFormat::Secs, true) };
+        rule.trigger = Trigger::At {
+            at: at(19).to_rfc3339_opts(SecondsFormat::Secs, true),
+        };
         assert!(register(&ledger, &rule).is_err());
         rule.revision = 1;
         assert!(register(&ledger, &rule).is_err());

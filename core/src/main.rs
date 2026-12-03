@@ -241,7 +241,10 @@ fn app(state: AppState) -> Router {
         .route("/v1/inventory", get(inventory))
         .route("/v1/commands", get(list_commands).post(create_command))
         .route("/v1/commands/{command_id}", get(get_command))
-        .route("/v1/rule-triggers", axum::routing::post(register_rule_trigger))
+        .route(
+            "/v1/rule-triggers",
+            axum::routing::post(register_rule_trigger),
+        )
         .route("/v1/rule-fires", get(list_rule_fires))
         .route("/v1/diagnostics", get(diagnostics))
         .route(
@@ -1486,7 +1489,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let inventory = Inventory::new();
-    tokio::spawn(rule_trigger_sweeper(Arc::clone(&ledger), config.household_id.clone()));
+    tokio::spawn(rule_trigger_sweeper(
+        Arc::clone(&ledger),
+        config.household_id.clone(),
+    ));
     let ha_config = HaConfig::from_env().map_err(std::io::Error::other)?;
     // Nenastavené prepojenie je iný stav než spadnuté. Jednotka bez HA tokenu
     // nie je pokazená a diagnostika to nesmie hlásiť ako poruchu.
@@ -2175,15 +2181,39 @@ mod tests {
             "plan_id": "plan:night",
             "revision": 1,
             "trigger": {"type": "at", "at": "2026-12-03T20:00:00Z"}
-        }).to_string();
-        let (forbidden, _) = call(state.clone(), "POST", "/v1/rule-triggers", Some(&"r".repeat(32)), Some(input.clone())).await;
+        })
+        .to_string();
+        let (forbidden, _) = call(
+            state.clone(),
+            "POST",
+            "/v1/rule-triggers",
+            Some(&"r".repeat(32)),
+            Some(input.clone()),
+        )
+        .await;
         assert_eq!(forbidden, StatusCode::FORBIDDEN);
-        let (created, _) = call(state.clone(), "POST", "/v1/rule-triggers", Some(&owner), Some(input)).await;
+        let (created, _) = call(
+            state.clone(),
+            "POST",
+            "/v1/rule-triggers",
+            Some(&owner),
+            Some(input),
+        )
+        .await;
         assert_eq!(created, StatusCode::CREATED);
-        let now = chrono::DateTime::parse_from_rfc3339("2026-12-03T20:01:00Z").unwrap().with_timezone(&Utc);
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-03T20:01:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
         let ledger = state.ledger.lock().await;
-        assert_eq!(rule_trigger::due(&ledger, "pilot-home", now.clone()).unwrap().len(), 1);
-        assert!(rule_trigger::due(&ledger, "pilot-home", now).unwrap().is_empty());
+        assert_eq!(
+            rule_trigger::due(&ledger, "pilot-home", now.clone())
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(rule_trigger::due(&ledger, "pilot-home", now)
+            .unwrap()
+            .is_empty());
         assert!(ledger.recent("pilot-home", 10).unwrap().is_empty());
         drop(ledger);
         let (status, fires) = call(state, "GET", "/v1/rule-fires", Some(&owner), None).await;
