@@ -1,0 +1,23 @@
+{
+  "schema_version": "1.0",
+  "kind": "rule_plan",
+  "household_id": "home:demo",
+  "plan_id": "plan:living-light",
+  "revision": 1,
+  "actor": {"actor_type": "user", "actor_id": "user:alice"},
+  "trigger": {"type": "manual"},
+  "conditions": [],
+  "steps": [
+    {
+      "step_id": "step:light",
+      "device_id": "device:living-light",
+      "capability_id": "power",
+      "operation": "set",
+      "value": true,
+      "depends_on": [],
+      "required_role": "member",
+      "requires_confirmation": false,
+      "on_failure": "stop"
+    }
+  ]
+}
