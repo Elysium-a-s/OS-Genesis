@@ -8,7 +8,7 @@ use chrono::{SecondsFormat, Utc};
 use futures_util::{SinkExt, StreamExt};
 use serde::Serialize;
 use serde_json::{json, Value};
-use tokio::sync::RwLock;
+use tokio::sync::{mpsc, RwLock};
 use tokio_tungstenite::{connect_async, tungstenite::Message};
 
 #[derive(Clone)]
@@ -122,6 +122,16 @@ pub struct Device {
     pub received_at: String,
     pub state_source: StateSource,
     pub availability: Availability,
+}
+
+/// Zmena z HA event streamu. Kontext je potrebný na rozlíšenie vlastného
+/// povelu; keď chýba, stavový trigger sa nesmie automaticky vyhodnotiť.
+#[derive(Clone, Debug)]
+pub struct HaStateChange {
+    pub device_id: String,
+    pub old_value: Option<bool>,
+    pub new_value: bool,
+    pub context_id: Option<String>,
 }
 
 /// Miestnosť domácnosti.
@@ -317,9 +327,15 @@ impl HaError {
 type Socket =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
-pub async fn run(config: HaConfig, inventory: Inventory, registry: Registry, link: Link) {
+pub async fn run(
+    config: HaConfig,
+    inventory: Inventory,
+    registry: Registry,
+    link: Link,
+    changes: mpsc::Sender<HaStateChange>,
+) {
     loop {
-        let result = run_session(&config, &inventory, &registry, &link).await;
+        let result = run_session(&config, &inventory, &registry, &link, Some(&changes)).await;
         // Po strate sedenia sa inventár prizná ako neznámy a prepojenie ako
         // spadnuté. Poradie je dôležité: keby sa najprv ohlásilo spadnuté
         // prepojenie, ostal by okamih, v ktorom panel čítal starý stav
@@ -423,6 +439,7 @@ async fn run_session(
     inventory: &Inventory,
     registry: &Registry,
     link: &Link,
+    changes: Option<&mpsc::Sender<HaStateChange>>,
 ) -> Result<(), HaError> {
     let (mut socket, _) = connect_async(&config.websocket_url)
         .await
@@ -478,6 +495,7 @@ async fn run_session(
             inventory.replace(states).await;
             for event in &buffered_events {
                 inventory.apply_event(event).await;
+                send_change(changes, event);
             }
             states_loaded = true;
         } else if load.owns(id) {
@@ -506,6 +524,7 @@ async fn run_session(
         if message["type"] == "event" {
             if id == STATES_SUBSCRIPTION {
                 inventory.apply_event(&message).await;
+                send_change(changes, &message);
             } else if REGISTRY_SUBSCRIPTIONS.iter().any(|(known, _)| *known == id) {
                 // Nové čítanie aj vtedy, keď už jedno beží: tá staršia odpoveď
                 // by opisovala stav pred touto zmenou.
@@ -612,6 +631,42 @@ fn map_state_with_source(state: &Value, source: StateSource) -> Option<Device> {
     })
 }
 
+fn power_value(state: &Value) -> Option<bool> {
+    match state.get("state")?.as_str()? {
+        "on" => Some(true),
+        "off" => Some(false),
+        _ => None,
+    }
+}
+
+fn event_change(message: &Value) -> Option<HaStateChange> {
+    let data = message.get("event")?.get("data")?;
+    let entity_id = data.get("entity_id")?.as_str()?;
+    if !supported_entity(entity_id) {
+        return None;
+    }
+    let new_value = power_value(data.get("new_state")?)?;
+    let old_value = data.get("old_state").and_then(power_value);
+    let context_id = message["event"]["context"]["id"]
+        .as_str()
+        .or_else(|| data["new_state"]["context"]["id"].as_str())
+        .map(str::to_owned);
+    Some(HaStateChange {
+        device_id: format!("ha:{entity_id}"),
+        old_value,
+        new_value,
+        context_id,
+    })
+}
+
+fn send_change(changes: Option<&mpsc::Sender<HaStateChange>>, message: &Value) {
+    if let (Some(changes), Some(change)) = (changes, event_change(message)) {
+        if changes.try_send(change).is_err() {
+            tracing::warn!("HA state trigger queue full or closed; event not claimed");
+        }
+    }
+}
+
 /// Zloží mapovanie miestností z odpovedí na `REGISTRY_COMMANDS`.
 ///
 /// Entita má miestnosť priamo (`area_id` v entity registri) alebo ju dedí od
@@ -711,6 +766,25 @@ mod tests {
         assert_eq!(unknown.power, None);
         assert_eq!(unknown.availability, Availability::Offline);
         assert!(map_state(&json!({"entity_id":"sensor.temperature","state":"20"})).is_none());
+    }
+
+    #[test]
+    fn state_event_carries_old_new_value_and_provider_context() {
+        let event = json!({
+            "event": {
+                "context": {"id": "ctx:external"},
+                "data": {
+                    "entity_id": "light.living",
+                    "old_state": {"state": "off"},
+                    "new_state": {"state": "on"}
+                }
+            }
+        });
+        let change = event_change(&event).unwrap();
+        assert_eq!(change.device_id, "ha:light.living");
+        assert_eq!(change.old_value, Some(false));
+        assert!(change.new_value);
+        assert_eq!(change.context_id.as_deref(), Some("ctx:external"));
     }
 
     #[tokio::test]
@@ -891,7 +965,7 @@ mod tests {
         let registry = Registry::new();
         let link = Link::new(LinkState::Connecting);
         let config = pilot_config(address);
-        run_session(&config, &inventory, &registry, &link)
+        run_session(&config, &inventory, &registry, &link, None)
             .await
             .unwrap_err();
         assert_eq!(inventory.devices().await[0].power, Some(true));
@@ -914,7 +988,7 @@ mod tests {
         );
         inventory.mark_unknown().await;
         assert_eq!(inventory.devices().await[0].power, None);
-        run_session(&config, &inventory, &registry, &link)
+        run_session(&config, &inventory, &registry, &link, None)
             .await
             .unwrap_err();
         assert_eq!(inventory.devices().await[0].power, Some(true));
@@ -957,7 +1031,7 @@ mod tests {
         let inventory = Inventory::new();
         let registry = Registry::new();
         let link = Link::new(LinkState::Connecting);
-        run_session(&pilot_config(address), &inventory, &registry, &link)
+        run_session(&pilot_config(address), &inventory, &registry, &link, None)
             .await
             .unwrap_err();
         assert_eq!(
@@ -1000,7 +1074,7 @@ mod tests {
         let inventory = Inventory::new();
         let registry = Registry::new();
         let link = Link::new(LinkState::Connecting);
-        run_session(&pilot_config(address), &inventory, &registry, &link)
+        run_session(&pilot_config(address), &inventory, &registry, &link, None)
             .await
             .unwrap_err();
         let device = &inventory.devices().await[0];
@@ -1040,7 +1114,7 @@ mod tests {
         let inventory = Inventory::new();
         let registry = Registry::new();
         let link = Link::new(LinkState::Connecting);
-        run_session(&pilot_config(address), &inventory, &registry, &link)
+        run_session(&pilot_config(address), &inventory, &registry, &link, None)
             .await
             .unwrap_err();
         // Token bez administrátorských práv stojí názvy miestností, nie ovládanie.

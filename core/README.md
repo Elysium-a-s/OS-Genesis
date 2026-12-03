@@ -56,6 +56,14 @@ Každé zariadenie má `observed_at` (čas poslednej zmeny podľa HA), `received
 
 Ledger zatiaľ žiadny príkaz sám neodosiela a nemá HTTP endpoint. Idempotencia bráni opakovanému prijatiu, ale sama o sebe nedokazuje presne jedno fyzické vykonanie u externého poskytovateľa. Adaptér musí pri neistom výsledku použiť `unknown` a pred prípadným ďalším pokusom overiť stav zariadenia.
 
+## Lokálne triggery (ELYSIUM-465)
+
+Vlastník môže zaregistrovať jednorazový časový trigger cez `POST /v1/rule-triggers` s `household_id`, `plan_id`, `revision` a `trigger: {"type":"at","at":"...Z"}`. Core ho každých 30 sekúnd vyhodnotí aj bez internetu alebo HA spojenia. `GET /v1/rule-fires` vracia najviac 100 posledných trvalo uložených výskytov. Unikátny kľúč `(household_id, plan_id, revision, occurrence_key)` zabráni ďalšiemu výskytu po reštarte. Zmena revízie vyžaduje vyššie číslo; rovnaká revízia s iným obsahom sa odmietne.
+
+Vlastník môže zaregistrovať aj stavový trigger `{"type":"device_state","device_id":"ha:light.living","capability_id":"power","value":true}` pre zariadenie v aktuálnom HA inventári. HA WebSocket udalosť ho vyhodnotí iba pri známej zmene `off → on`, platnom kontexte poskytovateľa a bez zhody s vlastným alebo neistým povelom Genesis. Rovnaký kontext pre daný plán a revíziu vytvorí iba jeden výskyt. Pri chýbajúcom kontexte, neznámom starom stave alebo neistom pôvode sa výskyt nevytvorí.
+
+Výskyt **nie je vykonanie plánu ani povelu**. Zatiaľ sa iba uloží a vypíše do diagnostického logu. ELYSIUM-466 doplní autorizované vykonanie krokov z plného Rule/Plan kontraktu. Fyzické správanie a pôvod HA udalostí treba overiť na pilotnom zariadení.
+
 ## Časovo obmedzený prístup
 
 `core/src/grant.rs` vykoná rozhodnutie Behavior enginu ako dočasný unlock a pri expirácii ho vráti späť. Rozhodnutie musí prejsť kontraktom z `contracts/behavior/v1/decision.schema.json`; grant otvára iba operácia `apply` a iba vtedy, keď je okno `valid_from`–`expires_at` práve otvorené.

@@ -12,6 +12,7 @@ Celý stav Genesis je **jeden SQLite súbor** — v Home Assistant app `/data/ge
 | Časovo obmedzené granty a incidenty | Otvorený prístup, ktorý treba vrátiť späť |
 | Hlasové záznamy a audit | Doklad o tom, čo asistent rozhodol a prečo |
 | Vydané kreditívy | Kto má prístup; ich strata znamená nové párovanie pre všetkých |
+| Triggery pravidiel a ich výskyty | Po obnove sa jednorazový časový trigger nesmie zaznamenať druhýkrát |
 
 Konfigurácia (tokeny, HA adresa) v súbore nie je — tá žije v prostredí, respektíve v možnostiach app. Záloha databázy teda **neobsahuje** bootstrap tokeny ani HA token.
 
@@ -40,6 +41,8 @@ Po obnove staršej zálohy platí, že sa vrátil aj stav prístupov: kreditívy
 Schéma sa rozširuje prírastkovo (`CREATE TABLE IF NOT EXISTS`, ohraničené `ALTER`), takže nová verzia si databázu doplní pri otvorení sama. Aktívne pravidlá, granty ani kreditívy sa pri tom nemažú — žiadna migrácia riadky neodstraňuje.
 
 Databáza si pamätá verziu schémy v `PRAGMA user_version`. Pred aktualizáciou si urobte zálohu; nie preto, že by migrácia mazala, ale preto, že rollback bez zálohy je neúplný (nižšie).
+
+Schéma v2 pridáva triggery a ich trvalé výskyty. Starší core so schémou v1 ju zámerne odmietne otvoriť; rollback vyžaduje zálohu pred aktualizáciou.
 
 ## Rollback
 
