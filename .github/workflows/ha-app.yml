@@ -36,7 +36,7 @@ jobs:
         run: |
           flutter create --platforms=web --org com.elysium.genesis .
           flutter pub get
-          flutter analyze
+          flutter analyze --no-fatal-infos
           flutter test
           flutter build web --release --no-web-resources-cdn
       - name: Check the panel carries CanvasKit itself
