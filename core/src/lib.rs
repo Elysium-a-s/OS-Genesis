@@ -6,4 +6,5 @@ pub mod ha;
 pub mod ha_command;
 pub mod identity;
 pub mod ledger;
+pub mod rule_trigger;
 pub mod voice;

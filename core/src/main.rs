@@ -25,6 +25,7 @@ use genesis_core::{
     ha_command::{self, ExecutionError},
     identity::{self, Role},
     ledger::{Actor, ActorType, CommandRequest, Ledger, LedgerError, Snapshot, Status},
+    rule_trigger::{self, RuleTrigger, Trigger},
     voice,
 };
 use serde::{Deserialize, Serialize};
@@ -240,6 +241,8 @@ fn app(state: AppState) -> Router {
         .route("/v1/inventory", get(inventory))
         .route("/v1/commands", get(list_commands).post(create_command))
         .route("/v1/commands/{command_id}", get(get_command))
+        .route("/v1/rule-triggers", axum::routing::post(register_rule_trigger))
+        .route("/v1/rule-fires", get(list_rule_fires))
         .route("/v1/diagnostics", get(diagnostics))
         .route(
             behavior_channel::DECISIONS_PATH,
@@ -1077,6 +1080,32 @@ async fn list_commands(
     Ok(Json(commands))
 }
 
+/// Pilotný jeden časový trigger. Toto iba zapíše definíciu; povel sa neposiela.
+async fn register_rule_trigger(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(rule): Json<RuleTrigger>,
+) -> Result<StatusCode, StatusCode> {
+    household_owner(&headers, &state).await?;
+    if rule.household_id != state.household_id || !matches!(&rule.trigger, Trigger::At { .. }) {
+        return Err(StatusCode::UNPROCESSABLE_ENTITY);
+    }
+    let ledger = state.ledger.lock().await;
+    rule_trigger::register(&ledger, &rule).map_err(map_ledger_error)?;
+    Ok(StatusCode::CREATED)
+}
+
+async fn list_rule_fires(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<rule_trigger::Fire>>, StatusCode> {
+    principal(&headers, &state).await?;
+    let ledger = state.ledger.lock().await;
+    rule_trigger::recent_fires(&ledger, &state.household_id)
+        .map(Json)
+        .map_err(map_ledger_error)
+}
+
 #[derive(Serialize)]
 struct Diagnostics {
     unit: UnitDiagnostics,
@@ -1388,6 +1417,22 @@ async fn health() -> Json<serde_json::Value> {
 /// obsluha povelu.
 const RECONCILE_TICK: Duration = Duration::from_secs(30);
 
+async fn rule_trigger_sweeper(ledger: Arc<Mutex<Ledger>>, household_id: String) {
+    let mut ticker = tokio::time::interval(RECONCILE_TICK);
+    loop {
+        ticker.tick().await;
+        let ledger = ledger.lock().await;
+        match rule_trigger::due(&ledger, &household_id, Utc::now()) {
+            Ok(fires) => {
+                for fire in fires {
+                    tracing::info!(plan_id = %fire.plan_id, revision = fire.revision, "rule trigger claimed; no device action sent");
+                }
+            }
+            Err(error) => tracing::warn!(%error, "rule trigger pass failed"),
+        }
+    }
+}
+
 async fn reconcile_sweeper(config: HaConfig, inventory: Inventory, ledger: Arc<Mutex<Ledger>>) {
     let mut ticker = tokio::time::interval(RECONCILE_TICK);
     loop {
@@ -1441,6 +1486,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let inventory = Inventory::new();
+    tokio::spawn(rule_trigger_sweeper(Arc::clone(&ledger), config.household_id.clone()));
     let ha_config = HaConfig::from_env().map_err(std::io::Error::other)?;
     // Nenastavené prepojenie je iný stav než spadnuté. Jednotka bez HA tokenu
     // nie je pokazená a diagnostika to nesmie hlásiť ako poruchu.
@@ -2117,6 +2163,32 @@ mod tests {
             status,
             serde_json::from_slice(&bytes).unwrap_or(Value::Null),
         )
+    }
+
+    #[tokio::test]
+    async fn owner_registers_time_trigger_without_sending_a_device_command() {
+        let mut state = test_state(Some("r".repeat(32)));
+        state.write_token = Some("o".repeat(32));
+        let owner = "o".repeat(32);
+        let input = serde_json::json!({
+            "household_id": "pilot-home",
+            "plan_id": "plan:night",
+            "revision": 1,
+            "trigger": {"type": "at", "at": "2026-12-03T20:00:00Z"}
+        }).to_string();
+        let (forbidden, _) = call(state.clone(), "POST", "/v1/rule-triggers", Some(&"r".repeat(32)), Some(input.clone())).await;
+        assert_eq!(forbidden, StatusCode::FORBIDDEN);
+        let (created, _) = call(state.clone(), "POST", "/v1/rule-triggers", Some(&owner), Some(input)).await;
+        assert_eq!(created, StatusCode::CREATED);
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-03T20:01:00Z").unwrap().with_timezone(&Utc);
+        let ledger = state.ledger.lock().await;
+        assert_eq!(rule_trigger::due(&ledger, "pilot-home", now.clone()).unwrap().len(), 1);
+        assert!(rule_trigger::due(&ledger, "pilot-home", now).unwrap().is_empty());
+        assert!(ledger.recent("pilot-home", 10).unwrap().is_empty());
+        drop(ledger);
+        let (status, fires) = call(state, "GET", "/v1/rule-fires", Some(&owner), None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(fires.as_array().unwrap().len(), 1);
     }
 
     #[tokio::test]
