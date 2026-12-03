@@ -1347,12 +1347,17 @@ class _GenesisHomeState extends State<GenesisHome> {
           // nerozhodla. Hádať jedno z nich by bola tá najhoršia odpoveď.
           if (outcome.candidates.isNotEmpty) ...[
             const SizedBox(height: 10),
-            Text('Jednotka sa nerozhodla medzi:',
+            Text(outcome.options.isNotEmpty
+                    ? 'Možnosti:'
+                    : 'Jednotka sa nerozhodla medzi:',
                 style: theme.textTheme.labelMedium),
             for (final candidate in outcome.candidates)
               Padding(
                 padding: const EdgeInsets.only(top: 4),
-                child: Text(_deviceLabel(candidate),
+                child: Text(outcome.options
+                        .where((option) => option.deviceId == candidate)
+                        .map((option) => option.name)
+                        .firstOrNull ?? _deviceLabel(candidate),
                     style: theme.textTheme.bodyMedium),
               ),
           ],

@@ -158,8 +158,16 @@ pub struct Unclear {
     pub reason: &'static str,
     /// Zariadenia, medzi ktorými sa nedalo rozhodnúť; inak prázdne.
     pub candidates: Vec<String>,
+    /// Názvy a identifikátory pre doplňujúcu otázku v klientovi.
+    pub options: Vec<ClarificationOption>,
     /// Veta pre používateľa. Hovorí iba to, čo Genesis naozaj vie.
     pub message: &'static str,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct ClarificationOption {
+    pub device_id: String,
+    pub name: String,
 }
 
 /// Vysvetlenie výsledku. `code` je pre klienta, `message` pre človeka; ani jedno
@@ -864,6 +872,7 @@ fn plain_unclear(reason: &'static str) -> Unclear {
     Unclear {
         reason,
         candidates: Vec::new(),
+        options: Vec::new(),
         message: explain_reason(reason).message,
     }
 }
@@ -874,6 +883,13 @@ fn unclear(reason: &'static str, devices: &[&Device]) -> Unclear {
         candidates: devices
             .iter()
             .map(|device| device.device_id.clone())
+            .collect(),
+        options: devices
+            .iter()
+            .map(|device| ClarificationOption {
+                device_id: device.device_id.clone(),
+                name: device.name.clone(),
+            })
             .collect(),
         message: explain_reason(reason).message,
     }
@@ -914,7 +930,7 @@ fn explain_reason(reason: &'static str) -> Explanation {
         UNRECOGNISED_ACTION => "Nerozumel som, čo mám urobiť.",
         CONFLICTING_ACTION => "V povele je zapnutie aj vypnutie, tak som neurobil nič.",
         NO_MATCHING_DEVICE => "Také zariadenie nepoznám.",
-        SEVERAL_MATCHING_DEVICES => "Nevedel som, ktoré zariadenie máš na mysli.",
+        SEVERAL_MATCHING_DEVICES => "Ktoré zariadenie máš na mysli?",
         CONFIRMATION_REQUIRED => "Toto je citlivá akcia. Potrebujem potvrdenie.",
         UNKNOWN_CONFIRMATION => "Také potvrdenie nepoznám.",
         EXPIRED_CONFIRMATION => "Potvrdenie už nie je platné.",
@@ -1213,6 +1229,10 @@ mod tests {
         let unclear = refusal(&resolution);
         assert_eq!(unclear.reason, SEVERAL_MATCHING_DEVICES);
         assert_eq!(unclear.candidates, ["ha:light.living", "ha:light.kitchen"]);
+        assert_eq!(unclear.message, "Ktoré zariadenie máš na mysli?");
+        assert_eq!(unclear.options[0].device_id, "ha:light.living");
+        assert_eq!(unclear.options[0].name, living().name);
+        assert_eq!(unclear.options[1].name, kitchen().name);
     }
 
     #[test]

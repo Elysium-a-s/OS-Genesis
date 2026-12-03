@@ -609,6 +609,7 @@ class GenesisVoiceOutcome {
     this.expiresAt,
     this.reason,
     this.candidates = const [],
+    this.options = const [],
     this.message,
   });
 
@@ -630,6 +631,7 @@ class GenesisVoiceOutcome {
 
   /// Zariadenia, medzi ktorými sa jednotka nerozhodla.
   final List<String> candidates;
+  final List<GenesisClarificationOption> options;
   final String? message;
 
   factory GenesisVoiceOutcome.fromJson(Map<String, dynamic> json) {
@@ -653,6 +655,9 @@ class GenesisVoiceOutcome {
       candidates: ((json['candidates'] as List<dynamic>?) ?? const [])
           .map((item) => item as String)
           .toList(),
+      options: ((json['options'] as List<dynamic>?) ?? const [])
+          .map((item) => GenesisClarificationOption.fromJson(item as Map<String, dynamic>))
+          .toList(),
       message: json['message'] as String?,
     );
   }
@@ -668,6 +673,19 @@ class GenesisVoiceOutcome {
   /// panel to nesmie zliať do „neúspechu": nevykonané z opatrnosti a nevykonané
   /// pre nepochopenie sú pre človeka dve rôzne veci.
   bool get touchedTheHouse => wasExecuted;
+}
+
+class GenesisClarificationOption {
+  const GenesisClarificationOption({required this.deviceId, required this.name});
+
+  final String deviceId;
+  final String name;
+
+  factory GenesisClarificationOption.fromJson(Map<String, dynamic> json) =>
+      GenesisClarificationOption(
+        deviceId: json['device_id'] as String,
+        name: json['name'] as String,
+      );
 }
 
 /// Záznam auditu hlasovej akcie.
