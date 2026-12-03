@@ -1,0 +1,36 @@
+{
+  "schema_version": "1.0",
+  "kind": "rule_plan",
+  "household_id": "home:demo",
+  "plan_id": "plan:movie",
+  "revision": 1,
+  "actor": {"actor_type": "user", "actor_id": "user:alice"},
+  "trigger": {"type": "manual"},
+  "conditions": [
+    {"type": "state_equals", "device_id": "device:living-light", "capability_id": "power", "value": true}
+  ],
+  "steps": [
+    {
+      "step_id": "step:lights",
+      "device_id": "device:living-light",
+      "capability_id": "power",
+      "operation": "set",
+      "value": false,
+      "depends_on": [],
+      "required_role": "member",
+      "requires_confirmation": false,
+      "on_failure": "stop"
+    },
+    {
+      "step_id": "step:tv",
+      "device_id": "device:living-tv",
+      "capability_id": "power",
+      "operation": "set",
+      "value": true,
+      "depends_on": ["step:lights"],
+      "required_role": "member",
+      "requires_confirmation": false,
+      "on_failure": "notify"
+    }
+  ]
+}

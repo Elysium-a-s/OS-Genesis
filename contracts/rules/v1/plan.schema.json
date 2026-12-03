@@ -1,0 +1,59 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Genesis rule plan v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "kind", "household_id", "plan_id", "revision", "actor", "trigger", "conditions", "steps"],
+  "properties": {
+    "schema_version": {"const": "1.0"},
+    "kind": {"const": "rule_plan"},
+    "household_id": {"$ref": "#/$defs/id"},
+    "plan_id": {"$ref": "#/$defs/id"},
+    "revision": {"type": "integer", "minimum": 1},
+    "actor": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["actor_type", "actor_id"],
+      "properties": {
+        "actor_type": {"enum": ["user", "service", "automation"]},
+        "actor_id": {"$ref": "#/$defs/id"}
+      }
+    },
+    "trigger": {"$ref": "#/$defs/trigger"},
+    "conditions": {"type": "array", "maxItems": 16, "items": {"$ref": "#/$defs/condition"}},
+    "steps": {"type": "array", "minItems": 1, "maxItems": 32, "items": {"$ref": "#/$defs/step"}}
+  },
+  "$defs": {
+    "id": {"type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]*$"},
+    "value": {"type": ["boolean", "number", "string"], "maxLength": 160},
+    "trigger": {
+      "oneOf": [
+        {"type": "object", "additionalProperties": false, "required": ["type"], "properties": {"type": {"const": "manual"}}},
+        {"type": "object", "additionalProperties": false, "required": ["type", "at"], "properties": {"type": {"const": "at"}, "at": {"type": "string", "format": "date-time", "pattern": "Z$"}}},
+        {"type": "object", "additionalProperties": false, "required": ["type", "device_id", "capability_id", "value"], "properties": {"type": {"const": "device_state"}, "device_id": {"$ref": "#/$defs/id"}, "capability_id": {"$ref": "#/$defs/id"}, "value": {"$ref": "#/$defs/value"}}}
+      ]
+    },
+    "condition": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "device_id", "capability_id", "value"],
+      "properties": {"type": {"const": "state_equals"}, "device_id": {"$ref": "#/$defs/id"}, "capability_id": {"$ref": "#/$defs/id"}, "value": {"$ref": "#/$defs/value"}}
+    },
+    "step": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["step_id", "device_id", "capability_id", "operation", "value", "depends_on", "required_role", "requires_confirmation", "on_failure"],
+      "properties": {
+        "step_id": {"$ref": "#/$defs/id"},
+        "device_id": {"$ref": "#/$defs/id"},
+        "capability_id": {"$ref": "#/$defs/id"},
+        "operation": {"const": "set"},
+        "value": {"$ref": "#/$defs/value"},
+        "depends_on": {"type": "array", "maxItems": 31, "uniqueItems": true, "items": {"$ref": "#/$defs/id"}},
+        "required_role": {"enum": ["owner", "member", "guest", "service"]},
+        "requires_confirmation": {"type": "boolean"},
+        "on_failure": {"enum": ["stop", "notify", "compensate"]}
+      }
+    }
+  }
+}
