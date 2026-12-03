@@ -94,7 +94,11 @@ String _unclear() => jsonEncode({
       'outcome': 'unclear',
       'reason': 'several_matching_devices',
       'candidates': ['ha:light.living', 'ha:lock.front'],
-      'message': 'Povel sa dá pochopiť viacerými spôsobmi, takže sa nevykonal.',
+      'options': [
+        {'device_id': 'ha:light.living', 'name': 'Obývačka — strop'},
+        {'device_id': 'ha:lock.front', 'name': 'Vchodové dvere'},
+      ],
+      'message': 'Ktoré zariadenie máš na mysli?',
     });
 
 /// Citlivá akcia: 202, nič sa nevykonalo, čaká sa na potvrdenie.
@@ -280,7 +284,8 @@ void main() {
     expect(find.text('Nevykonané'), findsOneWidget);
     expect(find.text('Vykonané'), findsNothing);
     expect(find.text('Povel sa nevykonal'), findsOneWidget);
-    expect(find.text('Jednotka sa nerozhodla medzi:'), findsOneWidget);
+    expect(find.text('Ktoré zariadenie máš na mysli?'), findsOneWidget);
+    expect(find.text('Možnosti:'), findsOneWidget);
     expect(find.text('Obývačka — strop'), findsWidgets);
     expect(find.text('Vchodové dvere'), findsWidgets);
 
