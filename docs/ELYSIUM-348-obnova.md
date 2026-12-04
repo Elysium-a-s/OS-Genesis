@@ -58,6 +58,8 @@ Schéma v7 pridáva oddelenú schválenú hlasovú pamäť a lokálne nastavenie
 
 Schéma v8 pridáva trvalé záznamy o vydaných proaktívnych návrhoch pre 24-hodinový limit. Rollback na v7 vyžaduje zálohu pred aktualizáciou.
 
+Schéma v9 pridáva hosťovské oprávnenia na vybrané zariadenia a audit ich zmien a odmietnutí. Rollback na v8 vyžaduje zálohu pred aktualizáciou.
+
 ## Rollback
 
 Staršia verzia **odmietne otvoriť novšiu databázu** a skončí chybou `the database was written by a newer Genesis`. Je to zámer: keby sa spustila, pracovala by s obsahom, o ktorom nevie, a to je presne spôsob, ako sa stratia aktívne pravidlá — tichým prepísaním alebo ignorovaním.
