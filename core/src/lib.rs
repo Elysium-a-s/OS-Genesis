@@ -1,3 +1,4 @@
+pub mod adapter_health;
 pub mod backup;
 pub mod behavior_channel;
 pub mod behavior_decision;
