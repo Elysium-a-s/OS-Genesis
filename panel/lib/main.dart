@@ -1998,6 +1998,8 @@ class _GenesisHomeState extends State<GenesisHome> {
         if (owner) ...[
           _issueCard(),
           const SizedBox(height: 12),
+          _supportAccessCard(),
+          const SizedBox(height: 12),
           _credentialsCard(),
           const SizedBox(height: 12),
         ] else if (_principal != null) ...[
@@ -2014,6 +2016,81 @@ class _GenesisHomeState extends State<GenesisHome> {
       ],
     );
   }
+
+  Future<void> _approveSupportAccess() async {
+    final approved = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Povoliť dočasnú diagnostiku?'),
+        content: const Text('Technická podpora uvidí iba stav jednotky a spojenia s Home Assistantom. Prístup platí najviac 60 minút a neumožňuje ovládať zariadenia ani čítať hlasové prepisy.'),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('Zrušiť')),
+          FilledButton(onPressed: () => Navigator.pop(context, true), child: const Text('Povoliť')),
+        ],
+      ),
+    );
+    if (approved != true || !mounted) return;
+    final base = _baseUrl();
+    if (base == null || _accessToken.text.isEmpty) return;
+    final api = GenesisApi(baseUrl: base, client: _client);
+    try {
+      final access = await api.issueSupportAccess(_accessToken.text);
+      if (!mounted) return;
+      final token = access['token'] as String;
+      final accessId = access['access_id'] as String;
+      await showDialog<void>(
+        context: context,
+        builder: (context) => AlertDialog(
+          title: const Text('Dočasný prístup podpory'),
+          content: SelectableText('Token (zobrazí sa len teraz):\n$token\n\nPlatí do ${access['expires_at']}. Poskytni ho podpore iba keď ju kontaktuješ.'),
+          actions: [
+            TextButton(
+              onPressed: () async {
+                await Clipboard.setData(ClipboardData(text: token));
+                if (context.mounted) Navigator.pop(context);
+              },
+              child: const Text('Kopírovať a zavrieť'),
+            ),
+            TextButton(
+              onPressed: () async {
+                try {
+                  await api.revokeSupportAccess(_accessToken.text, accessId);
+                  if (context.mounted) Navigator.pop(context);
+                } catch (_) {
+                  if (context.mounted) {
+                    ScaffoldMessenger.of(context).showSnackBar(
+                      const SnackBar(content: Text('Prístup sa nepodarilo odobrať. Platnosť sa skončí automaticky.')),
+                    );
+                  }
+                }
+              },
+              child: const Text('Odobrať prístup'),
+            ),
+          ],
+        ),
+      );
+    } on GenesisUnauthorized {
+      await _accessWasRefused();
+    } catch (_) {
+      if (mounted) setState(() => _accessError = 'Prístup podpore sa nepodarilo vydať.');
+    }
+  }
+
+  Widget _supportAccessCard() => ElysiumCard(
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text('Technická podpora', style: Theme.of(context).textTheme.titleLarge),
+            const SizedBox(height: 8),
+            const Text('Po tvojom súhlase dostane dočasný prístup len k diagnostike.'),
+            const SizedBox(height: 12),
+            OutlinedButton(
+              onPressed: _approveSupportAccess,
+              child: const Text('Povoliť diagnostiku na 60 minút'),
+            ),
+          ],
+        ),
+      );
 
   /// Kód sa zobrazí raz a panel to hovorí nahlas.
   Widget _issuedCodeCard(GenesisPairing pairing) {

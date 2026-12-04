@@ -105,7 +105,7 @@ pub enum LedgerError {
 /// pretože by o jej obsahu nevedela — a to je presne cesta, ako sa stratia
 /// aktívne pravidlá. Zábrana platí od tejto verzie dopredu; databázy, ktoré
 /// vznikli pred ňou, majú nulu a berú sa ako „táto verzia".
-pub const SCHEMA_VERSION: i64 = 11;
+pub const SCHEMA_VERSION: i64 = 12;
 
 pub struct Ledger {
     connection: Connection,
@@ -162,6 +162,7 @@ impl Ledger {
         connection.execute_batch(crate::guest_grant::SCHEMA)?;
         connection.execute_batch(crate::physical_identity::SCHEMA)?;
         connection.execute_batch(crate::privacy::SCHEMA)?;
+        connection.execute_batch(crate::support_access::SCHEMA)?;
         // Verzia sa zapíše až po tom, čo schéma naozaj existuje. Keby zápis
         // predchádzal, prerušené otvorenie by nechalo databázu označenú za
         // hotovú bez toho, aby bola.
