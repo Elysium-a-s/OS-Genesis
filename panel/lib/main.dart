@@ -1,8 +1,10 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 import 'package:http/http.dart' as http;
 
 import 'genesis_api.dart';
@@ -104,6 +106,8 @@ class _GenesisHomeState extends State<GenesisHome> {
   String? _accessError;
   String? _accessNotice;
   bool _busyWithAccess = false;
+  bool _busyWithPrivacy = false;
+  String? _privacyNotice;
   List<GenesisGrant> _grants = [];
   String? _grantsError;
   final _transcript = TextEditingController();
@@ -699,6 +703,8 @@ class _GenesisHomeState extends State<GenesisHome> {
                   _grantsSection(),
                   const SizedBox(height: ElysiumLayout.sectionSpacing + 8),
                   _voiceSection(),
+                  const SizedBox(height: ElysiumLayout.sectionSpacing + 8),
+                  _privacySection(),
                   const SizedBox(height: ElysiumLayout.sectionSpacing + 8),
                   _accessSection(),
                   const SizedBox(height: ElysiumLayout.sectionSpacing + 8),
@@ -2209,6 +2215,83 @@ class _GenesisHomeState extends State<GenesisHome> {
   /// Detail jedného povelu sa dá prečítať len vtedy, keď niekto jeho
   /// identifikátor má. Po obnovení stránky ho nemá nikto, takže bez tohto
   /// zoznamu by neistý povel zostal ležať bez toho, aby sa o ňom niekto dozvedel.
+  Future<void> _exportPersonalTranscripts() async {
+    final base = _baseUrl();
+    if (base == null || _accessToken.text.isEmpty) return;
+    setState(() => _busyWithPrivacy = true);
+    try {
+      final export = await GenesisApi(baseUrl: base, client: _client)
+          .personalTranscripts(_accessToken.text);
+      await Clipboard.setData(ClipboardData(text: jsonEncode(export)));
+      if (mounted) setState(() => _privacyNotice = 'Export bol skopírovaný do schránky.');
+    } on GenesisUnauthorized {
+      await _accessWasRefused();
+    } catch (_) {
+      if (mounted) setState(() => _privacyNotice = 'Export sa nepodarilo načítať.');
+    } finally {
+      if (mounted) setState(() => _busyWithPrivacy = false);
+    }
+  }
+
+  Future<void> _erasePersonalTranscripts() async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Vymazať moje hlasové prepisy?'),
+        content: const Text('Text prepisov sa nedá obnoviť. Záznamy o výsledkoch povelov zostanú zachované.'),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('Zrušiť')),
+          FilledButton(onPressed: () => Navigator.pop(context, true), child: const Text('Vymazať')),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+    final base = _baseUrl();
+    if (base == null || _accessToken.text.isEmpty) return;
+    setState(() => _busyWithPrivacy = true);
+    try {
+      final result = await GenesisApi(baseUrl: base, client: _client)
+          .erasePersonalTranscripts(_accessToken.text);
+      if (mounted) setState(() => _privacyNotice =
+          'Vymazané prepisy: ${result['affected_rows']}. Audit uchováva len počet a čas.');
+    } on GenesisUnauthorized {
+      await _accessWasRefused();
+    } catch (_) {
+      if (mounted) setState(() => _privacyNotice = 'Prepisy sa nepodarilo vymazať.');
+    } finally {
+      if (mounted) setState(() => _busyWithPrivacy = false);
+    }
+  }
+
+  Widget _privacySection() {
+    if (_principal?.role != 'owner' && _principal?.role != 'member') {
+      return const SizedBox.shrink();
+    }
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        const ElysiumSectionLabel('Súkromie'),
+        const SizedBox(height: 10),
+        const Text('Svoje uložené hlasové prepisy môžeš exportovať alebo vymazať. Spoločná pamäť domácnosti a prevádzkový audit sa spravujú osobitne.'),
+        const SizedBox(height: 12),
+        Wrap(spacing: 8, runSpacing: 8, children: [
+          OutlinedButton(
+            onPressed: _busyWithPrivacy ? null : _exportPersonalTranscripts,
+            child: const Text('Kopírovať moje prepisy'),
+          ),
+          OutlinedButton(
+            onPressed: _busyWithPrivacy ? null : _erasePersonalTranscripts,
+            child: const Text('Vymazať moje prepisy'),
+          ),
+        ]),
+        if (_privacyNotice != null) ...[
+          const SizedBox(height: 8),
+          Text(_privacyNotice!),
+        ],
+      ],
+    );
+  }
+
   Widget _ledgerSection() {
     final theme = Theme.of(context);
     final uncertain = _commands.where((command) => command.isUncertain).length;

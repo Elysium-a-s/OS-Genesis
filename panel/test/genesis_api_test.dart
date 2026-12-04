@@ -12,6 +12,25 @@ http.Response _ok(String body, [int status = 200]) =>
     http.Response.bytes(utf8.encode(body), status);
 
 void main() {
+  test('personal transcript export and erasure keep token out of URL', () async {
+    final calls = <http.Request>[];
+    final client = MockClient((request) async {
+      calls.add(request);
+      if (request.method == 'GET') {
+        return _ok('{"category":"voice_transcripts","transcripts":[],"pending":[]}');
+      }
+      return _ok('{"category":"voice_transcripts","affected_rows":1,"audit_event_id":"event-1"}');
+    });
+    final api = GenesisApi(baseUrl: Uri.parse('https://green.local/'), client: client);
+    expect((await api.personalTranscripts('member-secret'))['category'], 'voice_transcripts');
+    expect((await api.erasePersonalTranscripts('member-secret'))['affected_rows'], 1);
+    expect(calls.map((request) => request.method), ['GET', 'DELETE']);
+    expect(calls.map((request) => request.url.path),
+        ['/v1/privacy/transcripts', '/v1/privacy/transcripts']);
+    expect(calls.every((request) => request.headers['authorization'] == 'Bearer member-secret'), true);
+    expect(calls.every((request) => !request.url.toString().contains('member-secret')), true);
+  });
+
   test('owner sees identity evidence and merge sends endpoint IDs only', () async {
     final calls = <http.Request>[];
     final client = MockClient((request) async {
