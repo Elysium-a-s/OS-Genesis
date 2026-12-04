@@ -541,10 +541,10 @@ class _GenesisHomeState extends State<GenesisHome> {
   /// Kým tam je, prepínač sa neponúka. Slepé zopakovanie je presne to, čo sa pri
   /// neznámom výsledku nesmie stať: nikto nevie, či prvý povel prešiel, takže
   /// druhý môže zariadenie prepnúť naopak.
-  GenesisCommand? _uncertainCommandFor(String deviceId) {
+  GenesisCommand? _uncertainCommandFor(GenesisDevice device) {
     final last = _lastCommand;
     for (final command in [if (last != null) last, ..._commands]) {
-      if (command.deviceId == deviceId) {
+      if (command.deviceId == device.id || command.deviceId == device.physicalDeviceId) {
         return command.isUncertain ? command : null;
       }
     }
@@ -557,7 +557,8 @@ class _GenesisHomeState extends State<GenesisHome> {
       setState(() => _commandMessage = 'Táto rola nemôže ovládať zariadenie.');
       return;
     }
-    final uncertain = _uncertainCommandFor(device.id);
+    final targetId = device.physicalDeviceId ?? device.id;
+    final uncertain = _uncertainCommandFor(device);
     if (uncertain != null) {
       setState(() => _commandMessage =
           'Posledný povel na toto zariadenie skončil neisto (referencia ${uncertain.correlationId}). '
@@ -565,7 +566,7 @@ class _GenesisHomeState extends State<GenesisHome> {
       return;
     }
     setState(() {
-      _pendingDeviceId = device.id;
+      _pendingDeviceId = targetId;
       _commandMessage = null;
       _lastCommand = null;
     });
@@ -574,7 +575,7 @@ class _GenesisHomeState extends State<GenesisHome> {
       final result = await api.setPower(
         writeToken: _accessToken.text,
         householdId: _principal!.householdId,
-        deviceId: device.id,
+        deviceId: targetId,
         value: !device.power!,
       );
       if (mounted) {
@@ -2363,7 +2364,7 @@ class _GenesisHomeState extends State<GenesisHome> {
     final colors = ElysiumColors.of(context);
     final stale = device.isStale;
     final on = device.power == true;
-    final uncertain = _uncertainCommandFor(device.id);
+    final uncertain = _uncertainCommandFor(device);
     final state = stale
         ? 'Stav zastaraný alebo neznámy'
         : on

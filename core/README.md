@@ -18,7 +18,12 @@ a fyzický stav zostanú nedotknuté. Nové manuálne plány a stavové triggery
 ako `device_id` použiť `physical_device_id`; runtime ich pri vyhodnotení a
 vykonaní rozlíši na aktuálny endpoint. Po premenovaní HA entity zostáva také
 pravidlo naviazané na rovnaké fyzické ID. Doterajšie pravidlá s endpoint ID
-zostávajú uložené bez zmeny; ich automatická migrácia nie je súčasťou zlúčenia.
+zostávajú uložené bez zmeny. Keď sa HA entita premenuje a jej stabilný source
+key zostane rovnaký, staré endpoint ID funguje ako alias a stavový trigger sa
+vyhodnotí aj pod ním. Pri opätovnom použití endpoint ID pre iné zariadenie
+Genesis pridelí nové fyzické ID a staré endpoint ID zablokuje pre príkazy a
+stavové pravidlá. Nové zariadenie sa dá ovládať cez jeho fyzické ID, no
+historické pravidlo sa neprenesie na inú fyzickú vec bez rozhodnutia vlastníka.
 
 Minimálna Rust služba pre Linux. Poskytuje `GET /health` a tokenom chránené `GET /v1/devices`. Interný SQLite execution ledger eviduje prijatie povelu a pravdivé stavové prechody. Pilotné príkazy pre svetlo/zásuvku používajú samostatný write token, serverom určeného aktéra a execution ledger. Pilotné roly owner/member/guest sa vynucujú na API. Hlasový povel prechádza tou istou autorizáciou a tým istým ledgerom ako panel; Genesis pri tom neprijíma zvuk. Prístup sa vydáva párovaním s jednorazovým kódom a dá sa odobrať; tajomstvá sú v databáze iba ako odtlačok. Health odpoveď nepotvrdzuje pripojenie k Home Assistantu ani stav zariadení.
 

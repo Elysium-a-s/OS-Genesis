@@ -20,6 +20,7 @@ pub(crate) const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS physical_endpoints (
     source_key TEXT,
     hardware_ref TEXT,
     preferred INTEGER NOT NULL DEFAULT 0,
+    recycled INTEGER NOT NULL DEFAULT 0,
     name TEXT NOT NULL,
     last_seen_at TEXT NOT NULL,
     PRIMARY KEY (household_id, endpoint_id)
@@ -99,17 +100,18 @@ pub fn observe(
             .or(from_source)
             .unwrap_or_else(|| format!("physical:{}", Uuid::new_v4()));
         ledger.connection().execute(
-            "INSERT INTO physical_endpoints (household_id, endpoint_id, physical_id, source_key, hardware_ref, preferred, name, last_seen_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?8, ?6, ?7)
+            "INSERT INTO physical_endpoints (household_id, endpoint_id, physical_id, source_key, hardware_ref, preferred, recycled, name, last_seen_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?8, 0, ?6, ?7)
              ON CONFLICT(household_id, endpoint_id) DO UPDATE SET
                physical_id = excluded.physical_id,
                source_key = COALESCE(excluded.source_key, physical_endpoints.source_key),
                hardware_ref = COALESCE(excluded.hardware_ref, physical_endpoints.hardware_ref),
                preferred = CASE WHEN excluded.physical_id != physical_endpoints.physical_id
                                 THEN excluded.preferred ELSE physical_endpoints.preferred END,
+               recycled = CASE WHEN ?9 = 1 THEN 1 ELSE physical_endpoints.recycled END,
                name = excluded.name, last_seen_at = excluded.last_seen_at",
             params![household_id, endpoint, physical_id, source_key, hardware_ref,
-                device.name, Utc::now().to_rfc3339(), new_identity as i64],
+                device.name, Utc::now().to_rfc3339(), new_identity as i64, source_changed as i64],
         )?;
         identities.push(EndpointIdentity {
             endpoint_id: endpoint.clone(),
@@ -194,10 +196,20 @@ pub fn resolve(
     live: &[Device],
 ) -> Result<Option<Device>, LedgerError> {
     if !requested_id.starts_with("physical:") {
-        return Ok(live
-            .iter()
-            .find(|item| item.device_id == requested_id)
-            .cloned());
+        if let Some(device) = live.iter().find(|item| item.device_id == requested_id) {
+            if endpoint_recycled(ledger, household_id, requested_id)? {
+                return Ok(None);
+            }
+            return Ok(Some(device.clone()));
+        }
+        let physical_id: Option<String> = ledger.connection().query_row(
+            "SELECT physical_id FROM physical_endpoints WHERE household_id = ?1 AND endpoint_id = ?2",
+            params![household_id, requested_id], |row| row.get(0),
+        ).optional()?;
+        return match physical_id {
+            Some(id) => resolve(ledger, household_id, &id, live),
+            None => Ok(None),
+        };
     }
     let mut statement = ledger.connection().prepare(
         "SELECT endpoint_id, preferred FROM physical_endpoints
@@ -225,6 +237,41 @@ pub fn resolve(
     })
 }
 
+/// Historical endpoint IDs are retained as aliases, so stored rules survive
+/// a provider entity rename or an owner-confirmed physical grouping.
+pub fn endpoint_aliases(
+    ledger: &Ledger,
+    household_id: &str,
+    physical_id: &str,
+) -> Result<Vec<String>, LedgerError> {
+    let mut statement = ledger.connection().prepare(
+        "SELECT endpoint_id FROM physical_endpoints WHERE household_id = ?1 AND physical_id = ?2
+         ORDER BY endpoint_id LIMIT 65",
+    )?;
+    let rows = statement.query_map(params![household_id, physical_id], |row| row.get(0))?;
+    let aliases = rows.collect::<Result<Vec<String>, _>>()?;
+    if aliases.len() > 64 {
+        return Err(LedgerError::Invalid("too many physical endpoint aliases"));
+    }
+    Ok(aliases)
+}
+
+pub fn endpoint_recycled(
+    ledger: &Ledger,
+    household_id: &str,
+    endpoint_id: &str,
+) -> Result<bool, LedgerError> {
+    Ok(ledger
+        .connection()
+        .query_row(
+            "SELECT recycled FROM physical_endpoints WHERE household_id = ?1 AND endpoint_id = ?2",
+            params![household_id, endpoint_id],
+            |row| row.get(0),
+        )
+        .optional()?
+        .unwrap_or(false))
+}
+
 /// Validation can see a physical ID as an alias of its selected live endpoint.
 /// Legacy endpoint IDs remain present for existing plans.
 pub fn with_physical_aliases(
@@ -232,7 +279,12 @@ pub fn with_physical_aliases(
     household_id: &str,
     live: &[Device],
 ) -> Result<Vec<Device>, LedgerError> {
-    let mut result = live.to_vec();
+    let mut result = Vec::with_capacity(live.len());
+    for device in live {
+        if !endpoint_recycled(ledger, household_id, &device.device_id)? {
+            result.push(device.clone());
+        }
+    }
     let mut statement = ledger
         .connection()
         .prepare("SELECT DISTINCT physical_id FROM physical_endpoints WHERE household_id = ?1")?;
@@ -240,6 +292,13 @@ pub fn with_physical_aliases(
     for row in rows {
         let physical_id = row?;
         if let Some(mut device) = resolve(ledger, household_id, &physical_id, live)? {
+            for alias in endpoint_aliases(ledger, household_id, &physical_id)? {
+                if !live.iter().any(|item| item.device_id == alias) {
+                    let mut old = device.clone();
+                    old.device_id = alias;
+                    result.push(old);
+                }
+            }
             device.device_id = physical_id;
             result.push(device);
         }
@@ -287,6 +346,18 @@ mod tests {
                 &ledger,
                 "home",
                 &renamed[0].physical_id,
+                &[device("ha:light.new", "Lamp")]
+            )
+            .unwrap()
+            .unwrap()
+            .device_id,
+            "ha:light.new"
+        );
+        assert_eq!(
+            resolve(
+                &ledger,
+                "home",
+                "ha:light.old",
                 &[device("ha:light.new", "Lamp")]
             )
             .unwrap()
@@ -350,5 +421,26 @@ mod tests {
             .insert("ha:light.same".into(), "ha:light:demo:new".into());
         let new = observe(&ledger, "home", &[device("ha:light.same", "New")], &rooms).unwrap();
         assert_ne!(old[0].physical_id, new[0].physical_id);
+        assert!(endpoint_recycled(&ledger, "home", "ha:light.same").unwrap());
+        assert!(resolve(
+            &ledger,
+            "home",
+            "ha:light.same",
+            &[device("ha:light.same", "New")]
+        )
+        .unwrap()
+        .is_none());
+        assert_eq!(
+            resolve(
+                &ledger,
+                "home",
+                &new[0].physical_id,
+                &[device("ha:light.same", "New")]
+            )
+            .unwrap()
+            .unwrap()
+            .device_id,
+            "ha:light.same"
+        );
     }
 }

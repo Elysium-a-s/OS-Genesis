@@ -2244,6 +2244,27 @@ async fn rule_state_listener(
             .iter()
             .find(|identity| identity.endpoint_id == change.device_id)
             .map(|identity| identity.physical_id.as_str());
+        let recycled =
+            match physical_identity::endpoint_recycled(&ledger, &household_id, &change.device_id) {
+                Ok(recycled) => recycled,
+                Err(error) => {
+                    tracing::warn!(%error, "checking provider endpoint reuse failed");
+                    continue;
+                }
+            };
+        let aliases = match physical_id
+            .map(|physical_id| {
+                physical_identity::endpoint_aliases(&ledger, &household_id, physical_id)
+            })
+            .transpose()
+        {
+            Ok(Some(aliases)) => aliases,
+            Ok(None) => Vec::new(),
+            Err(error) => {
+                tracing::warn!(%error, "loading physical endpoint aliases failed");
+                continue;
+            }
+        };
         let endpoint_origin = match rule_trigger::classify_origin(
             &ledger,
             &household_id,
@@ -2275,12 +2296,30 @@ async fn rule_state_listener(
                 continue;
             }
         };
+        let mut alias_origins = Vec::new();
+        for alias in aliases.iter().filter(|alias| *alias != &change.device_id) {
+            match rule_trigger::classify_origin(
+                &ledger,
+                &household_id,
+                change.context_id.as_deref(),
+                alias,
+                change.new_value,
+            ) {
+                Ok(origin) => alias_origins.push(origin),
+                Err(error) => {
+                    tracing::warn!(%error, "classifying endpoint alias failed");
+                    alias_origins.push(rule_trigger::EventOrigin::Unclassified);
+                }
+            }
+        }
         let origin = if endpoint_origin == rule_trigger::EventOrigin::GenesisCommand
             || physical_origin == Some(rule_trigger::EventOrigin::GenesisCommand)
+            || alias_origins.contains(&rule_trigger::EventOrigin::GenesisCommand)
         {
             rule_trigger::EventOrigin::GenesisCommand
         } else if endpoint_origin == rule_trigger::EventOrigin::Unclassified
             || physical_origin == Some(rule_trigger::EventOrigin::Unclassified)
+            || alias_origins.contains(&rule_trigger::EventOrigin::Unclassified)
         {
             rule_trigger::EventOrigin::Unclassified
         } else {
@@ -2298,16 +2337,18 @@ async fn rule_state_listener(
         let now = Utc::now();
         if origin == rule_trigger::EventOrigin::External {
             if let Some(context_id) = change.context_id.as_deref() {
-                if let Err(error) = rule_simulation::record_external(
-                    &ledger,
-                    &household_id,
-                    context_id,
-                    &change.device_id,
-                    change.old_value,
-                    change.new_value,
-                    now,
-                ) {
-                    tracing::warn!(%error, "recording external HA change for simulation failed");
+                if !recycled {
+                    if let Err(error) = rule_simulation::record_external(
+                        &ledger,
+                        &household_id,
+                        context_id,
+                        &change.device_id,
+                        change.old_value,
+                        change.new_value,
+                        now,
+                    ) {
+                        tracing::warn!(%error, "recording external HA change for simulation failed");
+                    }
                 }
                 if let Some(physical_id) = physical_id {
                     if let Err(error) = rule_simulation::record_external(
@@ -2322,15 +2363,30 @@ async fn rule_state_listener(
                         tracing::warn!(%error, "recording physical state change failed");
                     }
                 }
-            }
-        }
-        match rule_trigger::state_changed(&ledger, observed, now) {
-            Ok(fires) => {
-                for fire in fires {
-                    tracing::info!(plan_id = %fire.plan_id, revision = fire.revision, "state rule trigger claimed; no device action sent");
+                for alias in aliases.iter().filter(|alias| *alias != &change.device_id) {
+                    if let Err(error) = rule_simulation::record_external(
+                        &ledger,
+                        &household_id,
+                        context_id,
+                        alias,
+                        change.old_value,
+                        change.new_value,
+                        now,
+                    ) {
+                        tracing::warn!(%error, "recording endpoint alias state change failed");
+                    }
                 }
             }
-            Err(error) => tracing::warn!(%error, "claiming HA state trigger failed"),
+        }
+        if !recycled {
+            match rule_trigger::state_changed(&ledger, observed, now) {
+                Ok(fires) => {
+                    for fire in fires {
+                        tracing::info!(plan_id = %fire.plan_id, revision = fire.revision, "state rule trigger claimed; no device action sent");
+                    }
+                }
+                Err(error) => tracing::warn!(%error, "claiming HA state trigger failed"),
+            }
         }
         if let Some(physical_id) = physical_id {
             let physical_event = rule_trigger::StateChange {
@@ -2344,6 +2400,20 @@ async fn rule_state_listener(
             };
             if let Err(error) = rule_trigger::state_changed(&ledger, physical_event, now) {
                 tracing::warn!(%error, "claiming physical state trigger failed");
+            }
+        }
+        for alias in aliases.iter().filter(|alias| *alias != &change.device_id) {
+            let alias_event = rule_trigger::StateChange {
+                household_id: &household_id,
+                device_id: alias,
+                capability_id: "power",
+                old_value: change.old_value,
+                new_value: change.new_value,
+                occurrence_key: change.context_id.as_deref(),
+                origin,
+            };
+            if let Err(error) = rule_trigger::state_changed(&ledger, alias_event, now) {
+                tracing::warn!(%error, "claiming endpoint alias trigger failed");
             }
         }
     }
@@ -3461,6 +3531,22 @@ mod tests {
             .as_str()
             .unwrap()
             .to_owned();
+        let legacy_rule = serde_json::json!({"household_id":"pilot-home","plan_id":"plan:legacy",
+            "revision":1,"trigger":{"type":"device_state","device_id":"ha:light.old",
+            "capability_id":"power","value":true}})
+        .to_string();
+        assert_eq!(
+            call(
+                state.clone(),
+                "POST",
+                "/v1/rule-triggers",
+                Some(&owner),
+                Some(legacy_rule)
+            )
+            .await
+            .0,
+            StatusCode::CREATED
+        );
 
         state.inventory = Inventory::with(vec![pilot_light("ha:light.new", "Lamp")]);
         let mut renamed_rooms = RegistrySnapshot::default();
@@ -3505,8 +3591,67 @@ mod tests {
         listener.await.unwrap();
         let ledger = state.ledger.lock().await;
         let fires = rule_trigger::recent_fires(&ledger, "pilot-home").unwrap();
-        assert_eq!(fires.len(), 1);
-        assert_eq!(fires[0].plan_id, "plan:physical");
+        assert_eq!(fires.len(), 2);
+        assert!(fires.iter().any(|fire| fire.plan_id == "plan:physical"));
+        assert!(fires.iter().any(|fire| fire.plan_id == "plan:legacy"));
+    }
+
+    #[tokio::test]
+    async fn legacy_rule_does_not_follow_a_recycled_endpoint_to_new_hardware() {
+        let owner = "o".repeat(32);
+        let mut state = test_state(None);
+        state.write_token = Some(owner.clone());
+        state.inventory = Inventory::with(vec![pilot_light("ha:light.same", "Old")]);
+        let mut rooms = RegistrySnapshot::default();
+        rooms
+            .source_key_of_device
+            .insert("ha:light.same".into(), "ha:light:demo:old".into());
+        state.ha_registry = Registry::with(rooms);
+        call(state.clone(), "GET", "/v1/inventory", Some(&owner), None).await;
+        let rule = serde_json::json!({"household_id":"pilot-home","plan_id":"plan:old",
+            "revision":1,"trigger":{"type":"device_state","device_id":"ha:light.same",
+            "capability_id":"power","value":true}})
+        .to_string();
+        assert_eq!(
+            call(
+                state.clone(),
+                "POST",
+                "/v1/rule-triggers",
+                Some(&owner),
+                Some(rule)
+            )
+            .await
+            .0,
+            StatusCode::CREATED
+        );
+        let mut new_rooms = RegistrySnapshot::default();
+        new_rooms
+            .source_key_of_device
+            .insert("ha:light.same".into(), "ha:light:demo:new".into());
+        state.ha_registry = Registry::with(new_rooms);
+        let (sender, receiver) = mpsc::channel(1);
+        let listener = tokio::spawn(rule_state_listener(
+            state.ledger.clone(),
+            state.household_id.clone(),
+            state.inventory.clone(),
+            state.ha_registry.clone(),
+            receiver,
+        ));
+        sender
+            .send(ha::HaStateChange {
+                device_id: "ha:light.same".into(),
+                old_value: Some(false),
+                new_value: true,
+                context_id: Some("ctx:external".into()),
+            })
+            .await
+            .unwrap();
+        drop(sender);
+        listener.await.unwrap();
+        let ledger = state.ledger.lock().await;
+        assert!(rule_trigger::recent_fires(&ledger, "pilot-home")
+            .unwrap()
+            .is_empty());
     }
 
     #[tokio::test]
