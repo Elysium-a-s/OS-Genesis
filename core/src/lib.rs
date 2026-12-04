@@ -11,6 +11,7 @@ pub mod identity;
 pub mod ledger;
 pub mod physical_identity;
 pub mod plan_run;
+pub mod privacy;
 pub mod proactive;
 pub mod rule_plan;
 pub mod rule_portability;
