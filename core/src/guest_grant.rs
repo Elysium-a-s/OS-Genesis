@@ -23,7 +23,9 @@ CREATE TABLE IF NOT EXISTS guest_grant_audit (
     credential_id TEXT NOT NULL,
     device_id TEXT NOT NULL,
     reason TEXT NOT NULL,
-    at TEXT NOT NULL
+    at TEXT NOT NULL,
+    minute_bucket TEXT NOT NULL,
+    UNIQUE (household_id, credential_id, device_id, reason, minute_bucket)
 );";
 
 #[derive(Debug, Serialize)]
@@ -178,10 +180,24 @@ pub fn audit(
     reason: &str,
     now: DateTime<Utc>,
 ) -> Result<(), LedgerError> {
+    let at = stamp(now);
+    let minute_bucket = &at[..16];
     ledger.connection().execute(
-        "INSERT INTO guest_grant_audit (household_id, credential_id, device_id, reason, at)
-         VALUES (?1, ?2, ?3, ?4, ?5)",
-        params![household_id, credential_id, device_id, reason, stamp(now)],
+        "DELETE FROM guest_grant_audit WHERE at < ?1",
+        [(now - Duration::days(30)).to_rfc3339_opts(SecondsFormat::Secs, true)],
+    )?;
+    ledger.connection().execute(
+        "INSERT OR IGNORE INTO guest_grant_audit
+         (household_id, credential_id, device_id, reason, at, minute_bucket)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![
+            household_id,
+            credential_id,
+            device_id,
+            reason,
+            at,
+            minute_bucket
+        ],
     )?;
     Ok(())
 }
@@ -334,6 +350,32 @@ mod tests {
         assert_eq!(
             audit_trail(&ledger, "home:one").unwrap()[0].reason,
             "scope_revoked"
+        );
+        audit(
+            &ledger,
+            "home:one",
+            &issued.credential_id,
+            "ha:light.two",
+            "scope_missing",
+            now,
+        )
+        .unwrap();
+        audit(
+            &ledger,
+            "home:one",
+            &issued.credential_id,
+            "ha:light.two",
+            "scope_missing",
+            now,
+        )
+        .unwrap();
+        assert_eq!(
+            audit_trail(&ledger, "home:one")
+                .unwrap()
+                .iter()
+                .filter(|event| event.reason == "scope_missing")
+                .count(),
+            1
         );
     }
 }

@@ -1040,7 +1040,19 @@ async fn guest_command(
     if caller.role != Role::Guest || input.household_id != state.household_id {
         return Err(StatusCode::FORBIDDEN);
     }
+    if !valid_opaque_id(&input.device_id) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
     let credential_id = caller.credential_id.ok_or(StatusCode::FORBIDDEN)?;
+    if !state
+        .inventory
+        .devices()
+        .await
+        .iter()
+        .any(|device| device.device_id == input.device_id)
+    {
+        return Err(StatusCode::NOT_FOUND);
+    }
     let now = Utc::now();
     let mut ledger = state.ledger.lock().await;
     match guest_grant::allowed(
