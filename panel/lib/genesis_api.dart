@@ -856,6 +856,21 @@ class GenesisApi {
   Future<GenesisPrincipal> me(String accessToken) async =>
       GenesisPrincipal.fromJson(await _getJson('v1/me', accessToken, 'identity'));
 
+  Future<Map<String, dynamic>> personalTranscripts(String accessToken) =>
+      _getJson('v1/privacy/transcripts', accessToken, 'privacy export');
+
+  Future<Map<String, dynamic>> erasePersonalTranscripts(String accessToken) async {
+    final response = await _client.delete(
+      _path('v1/privacy/transcripts'),
+      headers: {'Authorization': 'Bearer $accessToken'},
+    ).timeout(const Duration(seconds: 8));
+    _refuseIfUnauthorized(response, 'privacy erasure');
+    if (response.statusCode != 200) {
+      throw StateError('Genesis privacy erasure HTTP ${response.statusCode}');
+    }
+    return _asObject(response);
+  }
+
   /// Domácnosť, miestnosti a zariadenia jedným dotazom.
   ///
   /// Jedným preto, že miestnosti a zariadenia musia byť z toho istého okamihu:

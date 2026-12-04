@@ -26,7 +26,7 @@ use genesis_core::{
     ha_command::{self, ExecutionError},
     identity::{self, Role},
     ledger::{Actor, ActorType, CommandRequest, Ledger, LedgerError, Snapshot, Status},
-    physical_identity, plan_run, proactive,
+    physical_identity, plan_run, privacy, proactive,
     rule_plan::{self, Plan, Rejection},
     rule_portability::{self, PortableRule},
     rule_simulation,
@@ -295,6 +295,12 @@ fn app(state: AppState) -> Router {
             axum::routing::post(voice_confirmation),
         )
         .route("/v1/voice/audit", get(voice_audit))
+        .route("/v1/privacy/categories", get(privacy_categories))
+        .route(
+            "/v1/privacy/transcripts",
+            get(export_personal_transcripts).delete(erase_personal_transcripts),
+        )
+        .route("/v1/privacy/erasure-audit", get(personal_erasure_audit))
         .route(
             "/v1/voice/suggestions/next",
             axum::routing::post(next_voice_suggestion),
@@ -1497,6 +1503,72 @@ async fn voice_audit(
         })
 }
 
+async fn personal_privacy_principal(
+    headers: &HeaderMap,
+    state: &AppState,
+) -> Result<Principal, StatusCode> {
+    let caller = principal(headers, state).await?;
+    if !matches!(caller.role, Role::Owner | Role::Member) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    Ok(caller)
+}
+
+async fn privacy_categories(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, StatusCode> {
+    let caller = personal_privacy_principal(&headers, &state).await?;
+    Ok(Json(serde_json::json!({"categories": [
+        {"id":"voice_transcripts", "scope":"actor", "exportable":true,
+         "erasable":true, "retention_days":privacy::TRANSCRIPT_RETENTION_DAYS},
+        {"id":"voice_memory", "scope":"household", "exportable":caller.role == Role::Owner,
+         "erasable":caller.role == Role::Owner, "endpoint":"/v1/voice/memory"},
+        {"id":"operational_audit", "scope":"household", "exportable":false,
+         "erasable":false, "reason":"required_for_command_and_incident_evidence"},
+        {"id":"behavior_access", "scope":"household", "exportable":false,
+         "erasable":false, "reason":"active_grants_and_relock_require_state"}
+    ]})))
+}
+
+async fn export_personal_transcripts(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<privacy::Export>, StatusCode> {
+    let caller = personal_privacy_principal(&headers, &state).await?;
+    let ledger = state.ledger.lock().await;
+    privacy::export_transcripts(&ledger, &state.household_id, &caller.actor_id, Utc::now())
+        .map(Json)
+        .map_err(map_ledger_error)
+}
+
+async fn erase_personal_transcripts(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<privacy::Erasure>, StatusCode> {
+    let caller = personal_privacy_principal(&headers, &state).await?;
+    let mut ledger = state.ledger.lock().await;
+    privacy::erase_transcripts(
+        &mut ledger,
+        &state.household_id,
+        &caller.actor_id,
+        Utc::now(),
+    )
+    .map(Json)
+    .map_err(map_ledger_error)
+}
+
+async fn personal_erasure_audit(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<privacy::ErasureAudit>>, StatusCode> {
+    let caller = personal_privacy_principal(&headers, &state).await?;
+    let ledger = state.ledger.lock().await;
+    privacy::erasure_audit(&ledger, &state.household_id, &caller.actor_id)
+        .map(Json)
+        .map_err(map_ledger_error)
+}
+
 async fn next_voice_suggestion(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -2205,6 +2277,17 @@ async fn health() -> Json<serde_json::Value> {
 /// obsluha povelu.
 const RECONCILE_TICK: Duration = Duration::from_secs(30);
 
+async fn privacy_retention_sweeper(ledger: Arc<Mutex<Ledger>>) {
+    let mut ticker = tokio::time::interval(Duration::from_secs(3600));
+    loop {
+        ticker.tick().await;
+        let ledger = ledger.lock().await;
+        if let Err(error) = privacy::purge_expired(&ledger, Utc::now()) {
+            tracing::warn!(%error, "privacy retention cleanup failed");
+        }
+    }
+}
+
 async fn rule_trigger_sweeper(ledger: Arc<Mutex<Ledger>>, household_id: String) {
     let mut ticker = tokio::time::interval(RECONCILE_TICK);
     loop {
@@ -2479,6 +2562,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let inventory = Inventory::new();
+    tokio::spawn(privacy_retention_sweeper(Arc::clone(&ledger)));
     tokio::spawn(rule_trigger_sweeper(
         Arc::clone(&ledger),
         config.household_id.clone(),
@@ -3438,6 +3522,86 @@ mod tests {
             status,
             serde_json::from_slice(&bytes).unwrap_or(Value::Null),
         )
+    }
+
+    #[tokio::test]
+    async fn privacy_endpoints_require_a_household_member_and_keep_a_content_free_audit() {
+        let owner = "o".repeat(32);
+        let member = "m".repeat(32);
+        let guest = "g".repeat(32);
+        let mut state = test_state(None);
+        state.write_token = Some(owner.clone());
+        state.member_token = Some(member.clone());
+        state.guest_token = Some(guest.clone());
+        assert_eq!(
+            call(state.clone(), "GET", "/v1/privacy/transcripts", None, None)
+                .await
+                .0,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            call(
+                state.clone(),
+                "GET",
+                "/v1/privacy/transcripts",
+                Some(&guest),
+                None
+            )
+            .await
+            .0,
+            StatusCode::FORBIDDEN
+        );
+        let (status, categories) = call(
+            state.clone(),
+            "GET",
+            "/v1/privacy/categories",
+            Some(&member),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(categories["categories"][0]["id"], "voice_transcripts");
+        assert_eq!(categories["categories"][1]["erasable"], false);
+        let (status, export) = call(
+            state.clone(),
+            "GET",
+            "/v1/privacy/transcripts",
+            Some(&member),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(export["transcripts"], serde_json::json!([]));
+        let (status, erased) = call(
+            state.clone(),
+            "DELETE",
+            "/v1/privacy/transcripts",
+            Some(&member),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(erased["affected_rows"], 0);
+        let (status, audit) = call(
+            state.clone(),
+            "GET",
+            "/v1/privacy/erasure-audit",
+            Some(&member),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(audit.as_array().unwrap().len(), 1);
+        assert!(audit[0].get("text").is_none());
+        let (_, owner_audit) = call(
+            state,
+            "GET",
+            "/v1/privacy/erasure-audit",
+            Some(&owner),
+            None,
+        )
+        .await;
+        assert_eq!(owner_audit, serde_json::json!([]));
     }
 
     #[tokio::test]
