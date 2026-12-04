@@ -83,6 +83,8 @@ pub const LEDGER_REFUSED: &str = "ledger_refused";
 pub const ROLE_NOT_PERMITTED: &str = "role_not_permitted";
 /// Požiadavka mierila na inú domácnosť.
 pub const OTHER_HOUSEHOLD: &str = "other_household";
+pub const SESSION_CONTEXT_MISSING: &str = "session_context_missing";
+pub const SESSION_FORGOTTEN: &str = "session_forgotten";
 
 /// Predpony Home Assistant entít, ktoré sú citlivé samy o sebe. Pilot mapuje
 /// iba `light.` a `switch.`, takže dnes sem nič z inventára nespadne; zoznam je
@@ -199,6 +201,9 @@ pub struct Spoken {
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "snake_case", tag = "outcome")]
 pub enum Outcome {
+    Forgotten {
+        explanation: Explanation,
+    },
     Executed {
         intent: Intent,
         command: Snapshot,
@@ -299,6 +304,36 @@ pub fn resolve(transcript: &str, devices: &[Device]) -> Resolution {
     Resolution::Unclear(plain_unclear(NO_MATCHING_DEVICE))
 }
 
+pub fn is_room_reference(transcript: &str) -> bool {
+    let target = target_stems(&normalize(transcript));
+    target == ["tam"] || target == ["there"]
+}
+
+pub fn is_forget_request(transcript: &str) -> bool {
+    matches!(normalize(transcript).as_slice(), [first, second]
+        if (first == "zabudni" && second == "toto") || (first == "forget" && second == "this"))
+}
+
+pub fn unclear_session(reason: &'static str) -> Resolution {
+    Resolution::Unclear(plain_unclear(reason))
+}
+
+pub fn resolve_in_room(transcript: &str, devices: &[Device], device_ids: &[String]) -> Resolution {
+    let value = match action(&normalize(transcript)) {
+        Ok(value) => value,
+        Err(unclear) => return Resolution::Unclear(unclear),
+    };
+    let candidates: Vec<_> = devices
+        .iter()
+        .filter(|device| device_ids.contains(&device.device_id))
+        .collect();
+    match candidates.as_slice() {
+        [device] => resolved(device, value),
+        [] => Resolution::Unclear(plain_unclear(NO_MATCHING_DEVICE)),
+        several => Resolution::Unclear(unclear(SEVERAL_MATCHING_DEVICES, several)),
+    }
+}
+
 /// Vykoná hlasový povel tou istou cestou ako panel.
 ///
 /// Nejednoznačný povel sa nedostane k ledgeru vôbec — nevznikne povel, nezapíše
@@ -314,8 +349,36 @@ pub async fn execute(
     declared_sensitive: &[String],
     now: DateTime<Utc>,
 ) -> Result<Outcome, ExecutionError> {
+    execute_with_resolution(
+        config,
+        inventory,
+        ledger,
+        household_id,
+        actor,
+        spoken,
+        declared_sensitive,
+        now,
+        None,
+    )
+    .await
+}
+
+/// A session may supply a resolution after checking actor, expiry and live
+/// room inventory. The original transcript remains the only transcript used
+/// for consent-based storage.
+pub async fn execute_with_resolution(
+    config: &HaConfig,
+    inventory: &Inventory,
+    ledger: &mut Ledger,
+    household_id: &str,
+    actor: Actor,
+    spoken: &Spoken,
+    declared_sensitive: &[String],
+    now: DateTime<Utc>,
+    resolution: Option<Resolution>,
+) -> Result<Outcome, ExecutionError> {
     let devices = inventory.devices().await;
-    let intent = match resolve(&spoken.transcript, &devices) {
+    let intent = match resolution.unwrap_or_else(|| resolve(&spoken.transcript, &devices)) {
         Resolution::Resolved(intent) => intent,
         Resolution::Unclear(unclear) => {
             write_audit(
@@ -939,6 +1002,8 @@ fn explain_reason(reason: &'static str) -> Explanation {
         DEVICE_NOT_EXECUTABLE => "Zariadenie teraz povel prijať nemôže.",
         ROLE_NOT_PERMITTED => "Na ovládanie zariadení nemáš oprávnenie.",
         OTHER_HOUSEHOLD => "To nie je zariadenie tejto domácnosti.",
+        SESSION_CONTEXT_MISSING => "Neviem, ktorú miestnosť myslíš. Povedz jej názov.",
+        SESSION_FORGOTTEN => "Zabudol som kontext tejto relácie.",
         _ => "Povel sa nevykonal.",
     };
     Explanation {
@@ -1160,6 +1225,28 @@ mod tests {
             idempotency_key: "voice-1".to_owned(),
             correlation_id: "assist-1".to_owned(),
         }
+    }
+
+    #[test]
+    fn room_reference_requires_one_live_candidate() {
+        assert!(is_room_reference("Zhasni tam"));
+        assert!(is_forget_request("Zabudni toto"));
+        let devices = vec![living(), kitchen()];
+        let one = resolve_in_room("Zhasni tam", &devices, &["ha:light.living".to_owned()]);
+        assert_eq!(
+            one,
+            Resolution::Resolved(Intent::SetPower {
+                device_id: "ha:light.living".into(),
+                value: false,
+            })
+        );
+        let ambiguous = resolve_in_room(
+            "Zhasni tam",
+            &devices,
+            &["ha:light.living".to_owned(), "ha:light.kitchen".to_owned()],
+        );
+        assert_eq!(refusal(&ambiguous).reason, SEVERAL_MATCHING_DEVICES);
+        assert_eq!(refusal(&ambiguous).options.len(), 2);
     }
 
     /// Adresa, na ktorej nikto nepočúva: povel sa zapíše do ledgeru, ale

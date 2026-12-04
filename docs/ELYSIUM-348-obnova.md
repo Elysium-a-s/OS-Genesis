@@ -52,6 +52,8 @@ Schéma v4 pridáva históriu externých HA zmien pre simulátor. Staré udalost
 
 Schéma v5 pridáva nastavenie proaktívnych návrhov pre prehľad upozornení. Rollback na v4 vyžaduje zálohu pred aktualizáciou.
 
+Schéma v6 pridáva krátky kontext hlasovej relácie. Ukladá iba domácnosť, aktéra, reláciu, miestnosť a expiráciu; rollback na v5 vyžaduje zálohu pred aktualizáciou.
+
 ## Rollback
 
 Staršia verzia **odmietne otvoriť novšiu databázu** a skončí chybou `the database was written by a newer Genesis`. Je to zámer: keby sa spustila, pracovala by s obsahom, o ktorom nevie, a to je presne spôsob, ako sa stratia aktívne pravidlá — tichým prepísaním alebo ignorovaním.

@@ -275,6 +275,8 @@ Je to serverový prehľad, nie doručenie push notifikácie. Genesis zatiaľ nem
 
 `POST /v1/voice/commands` vezme prepis reči a vykoná ho tou istou cestou ako panel. Rozpoznávanie reči patrí hlasovému rozhraniu — v pilote Home Assistant Assist — a **Genesis neprijíma zvuk**: telo požiadavky má iba text, neznáme polia sa zamietajú, takže požiadavku so zvukom nie je možné ani poslať. STT/TTS adaptér je samostatná úloha epicu.
 
+Voliteľné `session_id` viaže krátky hlasový kontext na domácnosť a autentifikovaného aktéra. Po jednoznačne vyriešenom povele si Genesis na päť minút pamätá iba identifikátor miestnosti z HA registra, nie prepis či audio. Nadväzujúce „zhasni tam“ použije aktuálny inventár tej miestnosti; ak relácia chýba, vypršala, patrí inému aktérovi alebo je v miestnosti viac zariadení, vráti doplňujúcu otázku bez povelu. „Zabudni toto“ s `session_id` vymaže kontext. Bez `session_id` ostáva doterajšie jednovetové správanie. Fyzický hlasový pilot a STT/TTS nie sú týmto overené.
+
 ```json
 {
   "household_id": "pilot-home",
