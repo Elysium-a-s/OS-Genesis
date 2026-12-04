@@ -871,6 +871,29 @@ class GenesisApi {
     return _asObject(response);
   }
 
+  Future<Map<String, dynamic>> issueSupportAccess(String ownerToken) async {
+    final response = await _client.post(
+      _path('v1/support/access'),
+      headers: {'Authorization': 'Bearer $ownerToken'},
+    ).timeout(const Duration(seconds: 8));
+    _refuseIfUnauthorized(response, 'support access');
+    if (response.statusCode != 201) {
+      throw StateError('Genesis support access HTTP ${response.statusCode}');
+    }
+    return _asObject(response);
+  }
+
+  Future<void> revokeSupportAccess(String ownerToken, String accessId) async {
+    final response = await _client.delete(
+      _path('v1/support/access/${Uri.encodeComponent(accessId)}'),
+      headers: {'Authorization': 'Bearer $ownerToken'},
+    ).timeout(const Duration(seconds: 8));
+    _refuseIfUnauthorized(response, 'support revocation');
+    if (response.statusCode != 204) {
+      throw StateError('Genesis support revocation HTTP ${response.statusCode}');
+    }
+  }
+
   /// Domácnosť, miestnosti a zariadenia jedným dotazom.
   ///
   /// Jedným preto, že miestnosti a zariadenia musia byť z toho istého okamihu:

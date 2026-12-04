@@ -31,7 +31,7 @@ use genesis_core::{
     rule_portability::{self, PortableRule},
     rule_simulation,
     rule_trigger::{self, RuleTrigger, Trigger},
-    voice, voice_memory, voice_session,
+    support_access, voice, voice_memory, voice_session,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -275,6 +275,15 @@ fn app(state: AppState) -> Router {
         .route("/v1/plans/run", axum::routing::post(run_manual_plan))
         .route("/v1/plans/runs/{run_id}", get(get_plan_run))
         .route("/v1/diagnostics", get(diagnostics))
+        .route(
+            "/v1/support/access",
+            axum::routing::post(issue_support_access),
+        )
+        .route(
+            "/v1/support/access/{access_id}",
+            axum::routing::delete(revoke_support_access),
+        )
+        .route("/v1/support/diagnostics", get(support_diagnostics))
         .route("/v1/alerts", get(list_alerts))
         .route(
             "/v1/alerts/preferences",
@@ -1941,6 +1950,63 @@ struct UnitDiagnostics {
 /// tokenu, pretože ho volá watchdog Supervisora. Stav prepojenia na Home
 /// Assistant sa z neho prečítať nedá a ani nemá: je to údaj o domácnosti, a
 /// keby ho `/health` niesol, čítal by ho každý, kto sa dostane na port.
+async fn issue_support_access(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<(StatusCode, Json<support_access::IssuedAccess>), StatusCode> {
+    let owner = household_owner(&headers, &state).await?;
+    let ledger = state.ledger.lock().await;
+    let issued = support_access::issue(&ledger, &state.household_id, &owner.actor_id, Utc::now())
+        .map_err(map_ledger_error)?;
+    tracing::info!(access_id = %issued.access_id, "temporary support diagnostics approved");
+    Ok((StatusCode::CREATED, Json(issued)))
+}
+
+async fn revoke_support_access(
+    State(state): State<AppState>,
+    Path(access_id): Path<String>,
+    headers: HeaderMap,
+) -> Result<StatusCode, StatusCode> {
+    household_owner(&headers, &state).await?;
+    if !valid_opaque_id(&access_id) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let ledger = state.ledger.lock().await;
+    if support_access::revoke(&ledger, &state.household_id, &access_id, Utc::now())
+        .map_err(map_ledger_error)?
+    {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err(StatusCode::NOT_FOUND)
+    }
+}
+
+async fn support_diagnostics(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, StatusCode> {
+    let token = headers
+        .get(AUTHORIZATION)
+        .and_then(|value| value.as_bytes().strip_prefix(b"Bearer "))
+        .ok_or(StatusCode::UNAUTHORIZED)?;
+    let allowed = {
+        let ledger = state.ledger.lock().await;
+        support_access::valid(&ledger, &state.household_id, token, Utc::now())
+            .map_err(map_ledger_error)?
+    };
+    if !allowed {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    let link = state.ha_link.status().await;
+    Ok(Json(serde_json::json!({
+        "unit_version": env!("CARGO_PKG_VERSION"),
+        "home_assistant_state": link.state,
+        "home_assistant_last_error_category": link.last_error,
+        "last_inventory_at": link.last_inventory_at,
+        "last_inventory_devices": link.last_inventory_devices
+    })))
+}
+
 async fn diagnostics(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -3522,6 +3588,79 @@ mod tests {
             status,
             serde_json::from_slice(&bytes).unwrap_or(Value::Null),
         )
+    }
+
+    #[tokio::test]
+    async fn support_access_needs_owner_consent_and_cannot_read_other_routes() {
+        let owner = "o".repeat(32);
+        let member = "m".repeat(32);
+        let mut state = test_state(None);
+        state.write_token = Some(owner.clone());
+        state.member_token = Some(member.clone());
+        assert_eq!(
+            call(state.clone(), "GET", "/v1/support/diagnostics", None, None)
+                .await
+                .0,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            call(
+                state.clone(),
+                "POST",
+                "/v1/support/access",
+                Some(&member),
+                None
+            )
+            .await
+            .0,
+            StatusCode::FORBIDDEN
+        );
+        let (created, issued) = call(
+            state.clone(),
+            "POST",
+            "/v1/support/access",
+            Some(&owner),
+            None,
+        )
+        .await;
+        assert_eq!(created, StatusCode::CREATED);
+        let token = issued["token"].as_str().unwrap();
+        let access_id = issued["access_id"].as_str().unwrap();
+        let (ok, diagnostic) = call(
+            state.clone(),
+            "GET",
+            "/v1/support/diagnostics",
+            Some(token),
+            None,
+        )
+        .await;
+        assert_eq!(ok, StatusCode::OK);
+        assert!(diagnostic.get("home_assistant_state").is_some());
+        assert!(diagnostic.get("household_id").is_none());
+        assert_eq!(
+            call(state.clone(), "GET", "/v1/inventory", Some(token), None)
+                .await
+                .0,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            call(
+                state.clone(),
+                "DELETE",
+                &format!("/v1/support/access/{access_id}"),
+                Some(&owner),
+                None
+            )
+            .await
+            .0,
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(
+            call(state, "GET", "/v1/support/diagnostics", Some(token), None)
+                .await
+                .0,
+            StatusCode::UNAUTHORIZED
+        );
     }
 
     #[tokio::test]

@@ -12,6 +12,24 @@ http.Response _ok(String body, [int status = 200]) =>
     http.Response.bytes(utf8.encode(body), status);
 
 void main() {
+  test('support access is issued by owner and revoked by opaque ID', () async {
+    final calls = <http.Request>[];
+    final client = MockClient((request) async {
+      calls.add(request);
+      return request.method == 'POST'
+          ? _ok('{"access_id":"grant-1","token":"one-time-token","scope":"diagnostics_read"}', 201)
+          : _ok('', 204);
+    });
+    final api = GenesisApi(baseUrl: Uri.parse('https://green.local/'), client: client);
+    final issued = await api.issueSupportAccess('owner-secret');
+    expect(issued['scope'], 'diagnostics_read');
+    await api.revokeSupportAccess('owner-secret', issued['access_id'] as String);
+    expect(calls.map((request) => request.url.path),
+        ['/v1/support/access', '/v1/support/access/grant-1']);
+    expect(calls.every((request) => request.headers['authorization'] == 'Bearer owner-secret'), true);
+    expect(calls.every((request) => !request.url.toString().contains('owner-secret')), true);
+  });
+
   test('personal transcript export and erasure keep token out of URL', () async {
     final calls = <http.Request>[];
     final client = MockClient((request) async {
