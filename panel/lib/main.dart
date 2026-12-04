@@ -262,15 +262,23 @@ class _GenesisHomeState extends State<GenesisHome> {
   }
 
   Future<void> _confirmMerge(GenesisMergeProposal proposal) async {
+    String detail(GenesisIdentityEndpoint endpoint) {
+      final power = endpoint.power == null
+          ? 'neznámy'
+          : endpoint.power! ? 'zapnuté' : 'vypnuté';
+      return '${endpoint.name} (${endpoint.endpointId})\n'
+          'Miestnosť: ${endpoint.areaId ?? "bez miestnosti"}; '
+          'dostupnosť: ${endpoint.availability}; stav: $power';
+    }
     final approved = await showDialog<bool>(
       context: context,
       builder: (context) => AlertDialog(
         title: const Text('Spojiť dve cesty k zariadeniu?'),
-        content: Text('${proposal.first.name} (${proposal.first.endpointId})\n'
-          '${proposal.second.name} (${proposal.second.endpointId})\n\n'
+        content: Text('${detail(proposal.first)}\n\n'
+          '${detail(proposal.second)}\n\n'
           'Home Assistant ich priraďuje k tomu istému zariadeniu. '
-          'Rozdiely v stave: ${proposal.first.availability} / ${proposal.second.availability}. '
-          'Obe cesty a existujúce pravidlá zostanú zachované. Nič sa nezmaže.'),
+          'Obe cesty a existujúce pravidlá zostanú zachované. Nič sa nezmaže. '
+          'Ako hlavná cesta zostane ${proposal.first.endpointId}.'),
         actions: [
           TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('Zrušiť')),
           FilledButton(onPressed: () => Navigator.pop(context, true), child: const Text('Spojiť')),
