@@ -814,20 +814,29 @@ async fn run_manual_plan(
         return Ok(Json(receipt));
     }
     let devices = state.inventory.devices().await;
+    let rooms = state.ha_registry.snapshot().await;
+    physical_identity::observe(&ledger, &state.household_id, &devices, &rooms)
+        .map_err(map_ledger_error)?;
+    let validation_devices =
+        physical_identity::with_physical_aliases(&ledger, &state.household_id, &devices)
+            .map_err(map_ledger_error)?;
     let order = rule_plan::validate(
         &input.plan,
         &state.household_id,
         &actor,
         caller.role,
-        &devices,
+        &validation_devices,
     )
     .map_err(map_plan_rejection)?;
-    if input
-        .plan
-        .steps
-        .iter()
-        .any(|step| state.sensitive_devices.contains(&step.device_id))
-    {
+    if input.plan.steps.iter().any(|step| {
+        state.sensitive_devices.contains(&step.device_id)
+            || validation_devices.iter().any(|device| {
+                device.device_id == step.device_id
+                    && state
+                        .sensitive_devices
+                        .contains(&format!("ha:{}", device.provider_device_ref))
+            })
+    }) {
         return Err(StatusCode::UNPROCESSABLE_ENTITY);
     }
     let ha_config = state
@@ -1739,7 +1748,15 @@ async fn register_rule_trigger(
         ..
     } = &rule.trigger
     {
-        let known = state.inventory.devices().await.into_iter().any(|device| {
+        let devices = state.inventory.devices().await;
+        let rooms = state.ha_registry.snapshot().await;
+        let ledger = state.ledger.lock().await;
+        physical_identity::observe(&ledger, &state.household_id, &devices, &rooms)
+            .map_err(map_ledger_error)?;
+        let validation_devices =
+            physical_identity::with_physical_aliases(&ledger, &state.household_id, &devices)
+                .map_err(map_ledger_error)?;
+        let known = validation_devices.into_iter().any(|device| {
             device.device_id == device_id.as_str() && device.capability_id == capability_id.as_str()
         });
         if !known {
@@ -2207,11 +2224,27 @@ async fn rule_trigger_sweeper(ledger: Arc<Mutex<Ledger>>, household_id: String) 
 async fn rule_state_listener(
     ledger: Arc<Mutex<Ledger>>,
     household_id: String,
+    inventory: Inventory,
+    registry: Registry,
     mut changes: mpsc::Receiver<ha::HaStateChange>,
 ) {
     while let Some(change) = changes.recv().await {
         let ledger = ledger.lock().await;
-        let origin = match rule_trigger::classify_origin(
+        let devices = inventory.devices().await;
+        let rooms = registry.snapshot().await;
+        let identities = match physical_identity::observe(&ledger, &household_id, &devices, &rooms)
+        {
+            Ok(identities) => identities,
+            Err(error) => {
+                tracing::warn!(%error, "observing physical identity failed");
+                continue;
+            }
+        };
+        let physical_id = identities
+            .iter()
+            .find(|identity| identity.endpoint_id == change.device_id)
+            .map(|identity| identity.physical_id.as_str());
+        let endpoint_origin = match rule_trigger::classify_origin(
             &ledger,
             &household_id,
             change.context_id.as_deref(),
@@ -2223,6 +2256,35 @@ async fn rule_state_listener(
                 tracing::warn!(%error, "classifying HA state event failed");
                 continue;
             }
+        };
+        let physical_origin = physical_id
+            .map(|physical_id| {
+                rule_trigger::classify_origin(
+                    &ledger,
+                    &household_id,
+                    change.context_id.as_deref(),
+                    physical_id,
+                    change.new_value,
+                )
+            })
+            .transpose();
+        let physical_origin = match physical_origin {
+            Ok(origin) => origin,
+            Err(error) => {
+                tracing::warn!(%error, "classifying physical state event failed");
+                continue;
+            }
+        };
+        let origin = if endpoint_origin == rule_trigger::EventOrigin::GenesisCommand
+            || physical_origin == Some(rule_trigger::EventOrigin::GenesisCommand)
+        {
+            rule_trigger::EventOrigin::GenesisCommand
+        } else if endpoint_origin == rule_trigger::EventOrigin::Unclassified
+            || physical_origin == Some(rule_trigger::EventOrigin::Unclassified)
+        {
+            rule_trigger::EventOrigin::Unclassified
+        } else {
+            rule_trigger::EventOrigin::External
         };
         let observed = rule_trigger::StateChange {
             household_id: &household_id,
@@ -2247,6 +2309,19 @@ async fn rule_state_listener(
                 ) {
                     tracing::warn!(%error, "recording external HA change for simulation failed");
                 }
+                if let Some(physical_id) = physical_id {
+                    if let Err(error) = rule_simulation::record_external(
+                        &ledger,
+                        &household_id,
+                        context_id,
+                        physical_id,
+                        change.old_value,
+                        change.new_value,
+                        now,
+                    ) {
+                        tracing::warn!(%error, "recording physical state change failed");
+                    }
+                }
             }
         }
         match rule_trigger::state_changed(&ledger, observed, now) {
@@ -2256,6 +2331,20 @@ async fn rule_state_listener(
                 }
             }
             Err(error) => tracing::warn!(%error, "claiming HA state trigger failed"),
+        }
+        if let Some(physical_id) = physical_id {
+            let physical_event = rule_trigger::StateChange {
+                household_id: &household_id,
+                device_id: physical_id,
+                capability_id: "power",
+                old_value: change.old_value,
+                new_value: change.new_value,
+                occurrence_key: change.context_id.as_deref(),
+                origin,
+            };
+            if let Err(error) = rule_trigger::state_changed(&ledger, physical_event, now) {
+                tracing::warn!(%error, "claiming physical state trigger failed");
+            }
         }
     }
 }
@@ -2344,6 +2433,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         tokio::spawn(rule_state_listener(
             Arc::clone(&ledger),
             config.household_id.clone(),
+            inventory.clone(),
+            ha_registry.clone(),
             receiver,
         ));
         tokio::spawn(ha::run(
@@ -3352,6 +3443,70 @@ mod tests {
         );
         assert_eq!(devices[0]["device_id"], "ha:light.one");
         assert_eq!(devices[1]["device_id"], "ha:switch.two");
+    }
+
+    #[tokio::test]
+    async fn physical_state_rule_fires_after_ha_entity_rename() {
+        let owner = "o".repeat(32);
+        let mut state = test_state(None);
+        state.write_token = Some(owner.clone());
+        state.inventory = Inventory::with(vec![pilot_light("ha:light.old", "Lamp")]);
+        let mut original_rooms = RegistrySnapshot::default();
+        original_rooms
+            .source_key_of_device
+            .insert("ha:light.old".into(), "ha:demo:uuid-1".into());
+        state.ha_registry = Registry::with(original_rooms);
+        let (_, inventory) = call(state.clone(), "GET", "/v1/inventory", Some(&owner), None).await;
+        let physical_id = inventory["devices"][0]["physical_device_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        state.inventory = Inventory::with(vec![pilot_light("ha:light.new", "Lamp")]);
+        let mut renamed_rooms = RegistrySnapshot::default();
+        renamed_rooms
+            .source_key_of_device
+            .insert("ha:light.new".into(), "ha:demo:uuid-1".into());
+        state.ha_registry = Registry::with(renamed_rooms);
+        let rule = serde_json::json!({"household_id":"pilot-home","plan_id":"plan:physical",
+            "revision":1,"trigger":{"type":"device_state","device_id":physical_id,
+            "capability_id":"power","value":true}})
+        .to_string();
+        assert_eq!(
+            call(
+                state.clone(),
+                "POST",
+                "/v1/rule-triggers",
+                Some(&owner),
+                Some(rule)
+            )
+            .await
+            .0,
+            StatusCode::CREATED
+        );
+        let (sender, receiver) = mpsc::channel(1);
+        let listener = tokio::spawn(rule_state_listener(
+            state.ledger.clone(),
+            state.household_id.clone(),
+            state.inventory.clone(),
+            state.ha_registry.clone(),
+            receiver,
+        ));
+        sender
+            .send(ha::HaStateChange {
+                device_id: "ha:light.new".into(),
+                old_value: Some(false),
+                new_value: true,
+                context_id: Some("ctx:external".into()),
+            })
+            .await
+            .unwrap();
+        drop(sender);
+        listener.await.unwrap();
+        let ledger = state.ledger.lock().await;
+        let fires = rule_trigger::recent_fires(&ledger, "pilot-home").unwrap();
+        assert_eq!(fires.len(), 1);
+        assert_eq!(fires[0].plan_id, "plan:physical");
     }
 
     #[tokio::test]

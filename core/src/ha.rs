@@ -735,8 +735,11 @@ fn map_registry(answers: &[Option<Value>; 4], partial: bool) -> RegistrySnapshot
             row.get("unique_id").and_then(Value::as_str),
         ) {
             if !platform.is_empty() && !unique_id.is_empty() {
-                source_key_of_device
-                    .insert(endpoint_id.clone(), format!("ha:{platform}:{unique_id}"));
+                let domain = entity_id.split('.').next().unwrap_or_default();
+                source_key_of_device.insert(
+                    endpoint_id.clone(),
+                    format!("ha:{domain}:{platform}:{unique_id}"),
+                );
             }
         }
         if let Some(hardware_ref) = row.get("device_id").and_then(Value::as_str) {
@@ -843,7 +846,7 @@ mod tests {
                 Some(json!([{"id":"dev-1","area_id":"bedroom"}])),
                 Some(json!([
                     // Priame priradenie je konkrétnejšie než to od zariadenia.
-                    {"entity_id":"light.living","area_id":"living_room","device_id":"dev-1"},
+                    {"entity_id":"light.living","area_id":"living_room","device_id":"dev-1", "platform":"demo", "unique_id":"entity-1"},
                     // Toto svetlo miestnosť dedí od zariadenia.
                     {"entity_id":"switch.plug","device_id":"dev-1"},
                     // Doména, ktorú Genesis neovláda, do inventára nepatrí.
@@ -857,6 +860,20 @@ mod tests {
             false,
         );
         assert_eq!(snapshot.location_name.as_deref(), Some("Doma"));
+        assert_eq!(
+            snapshot
+                .source_key_of_device
+                .get("ha:light.living")
+                .map(String::as_str),
+            Some("ha:light:demo:entity-1")
+        );
+        assert_eq!(
+            snapshot
+                .hardware_ref_of_device
+                .get("ha:switch.plug")
+                .map(String::as_str),
+            Some("ha:dev-1")
+        );
         // Zoradené podľa názvu, nie podľa poradia z registra.
         assert_eq!(
             snapshot.areas,

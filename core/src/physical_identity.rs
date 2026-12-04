@@ -19,6 +19,7 @@ pub(crate) const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS physical_endpoints (
     physical_id TEXT NOT NULL,
     source_key TEXT,
     hardware_ref TEXT,
+    preferred INTEGER NOT NULL DEFAULT 0,
     name TEXT NOT NULL,
     last_seen_at TEXT NOT NULL,
     PRIMARY KEY (household_id, endpoint_id)
@@ -68,11 +69,19 @@ pub fn observe(
         let endpoint = &device.device_id;
         let source_key = rooms.source_key_of_device.get(endpoint);
         let hardware_ref = rooms.hardware_ref_of_device.get(endpoint);
-        let existing: Option<String> = ledger.connection().query_row(
-            "SELECT physical_id FROM physical_endpoints WHERE household_id = ?1 AND endpoint_id = ?2",
-            params![household_id, endpoint], |row| row.get(0),
+        let existing: Option<(String, Option<String>)> = ledger.connection().query_row(
+            "SELECT physical_id, source_key FROM physical_endpoints WHERE household_id = ?1 AND endpoint_id = ?2",
+            params![household_id, endpoint], |row| Ok((row.get(0)?, row.get(1)?)),
         ).optional()?;
-        let from_source: Option<String> = if existing.is_none() {
+        // A provider can recycle an entity ID for different hardware. Never
+        // carry its previous physical identity across a changed source key.
+        let source_changed = existing.as_ref().is_some_and(|(_, stored)| {
+            stored
+                .as_ref()
+                .zip(source_key)
+                .is_some_and(|(old, current)| old != current)
+        });
+        let from_source: Option<String> = if existing.is_none() || source_changed {
             if let Some(key) = source_key {
                 ledger.connection().query_row(
                     "SELECT physical_id FROM physical_endpoints WHERE household_id = ?1 AND source_key = ?2 ORDER BY last_seen_at DESC LIMIT 1",
@@ -84,18 +93,23 @@ pub fn observe(
         } else {
             None
         };
-        let physical_id = existing
+        let retained = existing.filter(|_| !source_changed).map(|(id, _)| id);
+        let new_identity = retained.is_none() && from_source.is_none();
+        let physical_id = retained
             .or(from_source)
             .unwrap_or_else(|| format!("physical:{}", Uuid::new_v4()));
         ledger.connection().execute(
-            "INSERT INTO physical_endpoints (household_id, endpoint_id, physical_id, source_key, hardware_ref, name, last_seen_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+            "INSERT INTO physical_endpoints (household_id, endpoint_id, physical_id, source_key, hardware_ref, preferred, name, last_seen_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?8, ?6, ?7)
              ON CONFLICT(household_id, endpoint_id) DO UPDATE SET
+               physical_id = excluded.physical_id,
                source_key = COALESCE(excluded.source_key, physical_endpoints.source_key),
                hardware_ref = COALESCE(excluded.hardware_ref, physical_endpoints.hardware_ref),
+               preferred = CASE WHEN excluded.physical_id != physical_endpoints.physical_id
+                                THEN excluded.preferred ELSE physical_endpoints.preferred END,
                name = excluded.name, last_seen_at = excluded.last_seen_at",
             params![household_id, endpoint, physical_id, source_key, hardware_ref,
-                device.name, Utc::now().to_rfc3339()],
+                device.name, Utc::now().to_rfc3339(), new_identity as i64],
         )?;
         identities.push(EndpointIdentity {
             endpoint_id: endpoint.clone(),
@@ -161,7 +175,74 @@ pub fn confirm(
         "UPDATE physical_endpoints SET physical_id = ?1 WHERE household_id = ?2 AND physical_id = ?3",
         params![keep.physical_id, household_id, join.physical_id],
     )?;
+    ledger.connection().execute(
+        "UPDATE physical_endpoints SET preferred = CASE WHEN endpoint_id = ?1 THEN 1 ELSE 0 END
+         WHERE household_id = ?2 AND physical_id = ?3",
+        params![keep_endpoint_id, household_id, keep.physical_id],
+    )?;
     Ok(true)
+}
+
+/// A physical ID resolves only when the live endpoint is unambiguous. If the
+/// owner merged multiple active endpoints, the explicitly kept endpoint wins.
+pub fn resolve(
+    ledger: &Ledger,
+    household_id: &str,
+    requested_id: &str,
+    live: &[Device],
+) -> Result<Option<Device>, LedgerError> {
+    if !requested_id.starts_with("physical:") {
+        return Ok(live
+            .iter()
+            .find(|item| item.device_id == requested_id)
+            .cloned());
+    }
+    let mut statement = ledger.connection().prepare(
+        "SELECT endpoint_id, preferred FROM physical_endpoints
+         WHERE household_id = ?1 AND physical_id = ?2",
+    )?;
+    let rows = statement.query_map(params![household_id, requested_id], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?))
+    })?;
+    let mut matches = Vec::new();
+    for row in rows {
+        let (endpoint, preferred) = row?;
+        if let Some(device) = live.iter().find(|item| item.device_id == endpoint) {
+            matches.push((device.clone(), preferred));
+        }
+    }
+    if matches.len() == 1 {
+        return Ok(matches.pop().map(|(device, _)| device));
+    }
+    let mut preferred = matches.into_iter().filter(|(_, preferred)| *preferred);
+    let first = preferred.next();
+    Ok(if preferred.next().is_none() {
+        first.map(|(device, _)| device)
+    } else {
+        None
+    })
+}
+
+/// Validation can see a physical ID as an alias of its selected live endpoint.
+/// Legacy endpoint IDs remain present for existing plans.
+pub fn with_physical_aliases(
+    ledger: &Ledger,
+    household_id: &str,
+    live: &[Device],
+) -> Result<Vec<Device>, LedgerError> {
+    let mut result = live.to_vec();
+    let mut statement = ledger
+        .connection()
+        .prepare("SELECT DISTINCT physical_id FROM physical_endpoints WHERE household_id = ?1")?;
+    let rows = statement.query_map([household_id], |row| row.get::<_, String>(0))?;
+    for row in rows {
+        let physical_id = row?;
+        if let Some(mut device) = resolve(ledger, household_id, &physical_id, live)? {
+            device.device_id = physical_id;
+            result.push(device);
+        }
+    }
+    Ok(result)
 }
 
 #[cfg(test)]
@@ -199,6 +280,23 @@ mod tests {
             .insert("ha:light.new".into(), "ha:demo:uuid-1".into());
         let renamed = observe(&ledger, "home", &[device("ha:light.new", "Lamp")], &rooms).unwrap();
         assert_eq!(old[0].physical_id, renamed[0].physical_id);
+        assert_eq!(
+            resolve(
+                &ledger,
+                "home",
+                &renamed[0].physical_id,
+                &[device("ha:light.new", "Lamp")]
+            )
+            .unwrap()
+            .unwrap()
+            .device_id,
+            "ha:light.new"
+        );
+        let aliases =
+            with_physical_aliases(&ledger, "home", &[device("ha:light.new", "Lamp")]).unwrap();
+        assert!(aliases
+            .iter()
+            .any(|device| device.device_id == renamed[0].physical_id));
         let again = observe(
             &ledger,
             "other-home",
@@ -227,6 +325,28 @@ mod tests {
         let after = observe(&ledger, "home", &devices, &rooms).unwrap();
         assert_eq!(after.len(), 2);
         assert_eq!(after[0].physical_id, after[1].physical_id);
+        assert_eq!(
+            resolve(&ledger, "home", &after[0].physical_id, &devices)
+                .unwrap()
+                .unwrap()
+                .device_id,
+            "ha:light.a"
+        );
         assert!(proposals(&after, &rooms).is_empty());
+    }
+
+    #[test]
+    fn recycled_provider_endpoint_does_not_inherit_the_previous_identity() {
+        let ledger = Ledger::in_memory().unwrap();
+        let mut rooms = RegistrySnapshot::default();
+        rooms
+            .source_key_of_device
+            .insert("ha:light.same".into(), "ha:light:demo:old".into());
+        let old = observe(&ledger, "home", &[device("ha:light.same", "Old")], &rooms).unwrap();
+        rooms
+            .source_key_of_device
+            .insert("ha:light.same".into(), "ha:light:demo:new".into());
+        let new = observe(&ledger, "home", &[device("ha:light.same", "New")], &rooms).unwrap();
+        assert_ne!(old[0].physical_id, new[0].physical_id);
     }
 }

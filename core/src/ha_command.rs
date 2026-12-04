@@ -268,12 +268,14 @@ pub async fn run_power_command(
     ledger: &mut Ledger,
     request: CommandRequest,
 ) -> Result<Snapshot, ExecutionError> {
-    let device = inventory
-        .devices()
-        .await
-        .into_iter()
-        .find(|item| item.device_id == request.device_id)
-        .ok_or(ExecutionError::UnknownDevice)?;
+    let live = inventory.devices().await;
+    let device = crate::physical_identity::resolve(
+        ledger,
+        &request.household_id,
+        &request.device_id,
+        &live,
+    )?
+    .ok_or(ExecutionError::UnknownDevice)?;
     // Neznáme zariadenie a zariadenie, ktoré povel práve nemôže prijať, sú pre
     // volajúceho dve rôzne odpovede.
     if !device.writable || device.availability != Availability::Online {
