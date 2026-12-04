@@ -30,7 +30,7 @@ use genesis_core::{
     rule_portability::{self, PortableRule},
     rule_simulation,
     rule_trigger::{self, RuleTrigger, Trigger},
-    voice,
+    voice, voice_session,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -989,6 +989,8 @@ struct SpokenCommand {
     transcript: String,
     idempotency_key: String,
     correlation_id: String,
+    /// Opaque ID of a short conversation. No transcript is stored in it.
+    session_id: Option<String>,
     /// Súhlas používateľa s uložením prepisu. Bez neho sa prepis neuloží.
     #[serde(default)]
     store_transcript: bool,
@@ -1009,17 +1011,70 @@ async fn voice_command(
     if transcript.is_empty() || transcript.chars().count() > MAX_TRANSCRIPT {
         return Err(StatusCode::BAD_REQUEST);
     }
+    if input
+        .session_id
+        .as_deref()
+        .is_some_and(|id| !voice_session::valid_session_id(id))
+    {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let now = Utc::now();
+    if voice::is_forget_request(transcript) {
+        let session_id = input.session_id.as_deref().ok_or(StatusCode::BAD_REQUEST)?;
+        let ledger = state.ledger.lock().await;
+        voice_session::forget(&ledger, &state.household_id, session_id, &caller.actor_id)
+            .map_err(map_ledger_error)?;
+        return Ok(answer(voice::Outcome::Forgotten {
+            explanation: voice::Explanation {
+                code: voice::SESSION_FORGOTTEN,
+                message: "Zabudol som kontext tejto relácie.",
+            },
+        }));
+    }
     let ha_config = state
         .ha_config
         .as_ref()
         .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
     let mut ledger = state.ledger.lock().await;
-    let outcome = voice::execute(
+    let resolution = if voice::is_room_reference(transcript) {
+        let area = input
+            .session_id
+            .as_deref()
+            .map(|session_id| {
+                voice_session::area(
+                    &ledger,
+                    &state.household_id,
+                    session_id,
+                    &caller.actor_id,
+                    now,
+                )
+            })
+            .transpose()
+            .map_err(map_ledger_error)?
+            .flatten();
+        let rooms = state.ha_registry.snapshot().await;
+        let devices = state.inventory.devices().await;
+        Some(match area {
+            Some(area) if !rooms.partial => {
+                let in_room: Vec<_> = rooms
+                    .area_of_device
+                    .iter()
+                    .filter(|(_, device_area)| **device_area == area)
+                    .map(|(device_id, _)| device_id.clone())
+                    .collect();
+                voice::resolve_in_room(transcript, &devices, &in_room)
+            }
+            _ => voice::unclear_session(voice::SESSION_CONTEXT_MISSING),
+        })
+    } else {
+        None
+    };
+    let outcome = voice::execute_with_resolution(
         ha_config,
         &state.inventory,
         &mut ledger,
         &state.household_id,
-        caller,
+        caller.clone(),
         &voice::Spoken {
             transcript: transcript.to_owned(),
             store_transcript: input.store_transcript,
@@ -1027,10 +1082,32 @@ async fn voice_command(
             correlation_id: input.correlation_id,
         },
         &state.sensitive_devices,
-        Utc::now(),
+        now,
+        resolution,
     )
     .await
     .map_err(map_execution_error)?;
+    if let (
+        Some(session_id),
+        voice::Outcome::Executed {
+            intent: voice::Intent::SetPower { device_id, .. },
+            ..
+        },
+    ) = (input.session_id.as_deref(), &outcome)
+    {
+        let rooms = state.ha_registry.snapshot().await;
+        if let Some(area_id) = rooms.area_of_device.get(device_id) {
+            voice_session::remember(
+                &ledger,
+                &state.household_id,
+                session_id,
+                &caller.actor_id,
+                area_id,
+                now,
+            )
+            .map_err(map_ledger_error)?;
+        }
+    }
     Ok(answer(outcome))
 }
 
@@ -1091,10 +1168,11 @@ async fn voice_audit(
         })
 }
 
-/// Stavový kód k výsledku. Iba vykonaný povel je 200; čokoľvek iné sa nesmie dať
-/// pochopiť ako hotovo. Log nesie dôvod, nikdy nie to, čo bolo povedané.
+/// Stavový kód k výsledku. Vykonaný povel alebo zabudnutie relácie je 200;
+/// nejasný povel sa nesmie dať pochopiť ako hotovo.
 fn answer(outcome: voice::Outcome) -> (StatusCode, Json<voice::Outcome>) {
     let status = match &outcome {
+        voice::Outcome::Forgotten { .. } => StatusCode::OK,
         voice::Outcome::Executed { .. } => StatusCode::OK,
         voice::Outcome::ConfirmationRequired { .. } => StatusCode::ACCEPTED,
         voice::Outcome::Unclear(unclear) => {
@@ -2305,6 +2383,173 @@ mod tests {
             .await
             .unwrap()
             .status()
+    }
+
+    #[tokio::test]
+    async fn a_room_reference_targets_the_only_device_in_the_saved_room() {
+        let mut state = test_state(None);
+        state.write_token = Some("o".repeat(32));
+        state.ha_config = Some(HaConfig {
+            websocket_url: "ws://127.0.0.1:1/api/websocket".into(),
+            token: "unused".into(),
+        });
+        state.inventory = Inventory::with(vec![
+            pilot_light("ha:light.living", "Obývačka svetlo"),
+            pilot_light("ha:light.kitchen", "Kuchyňa svetlo"),
+        ]);
+        state.ha_registry = Registry::with(RegistrySnapshot {
+            area_of_device: [
+                ("ha:light.living".into(), "ha:living".into()),
+                ("ha:light.kitchen".into(), "ha:kitchen".into()),
+            ]
+            .into(),
+            ..Default::default()
+        });
+        voice_session::remember(
+            &*state.ledger.lock().await,
+            "pilot-home",
+            "session:one",
+            "pilot-owner",
+            "ha:living",
+            Utc::now(),
+        )
+        .unwrap();
+        let request = serde_json::json!({
+            "household_id":"pilot-home", "transcript":"Zhasni tam",
+            "idempotency_key":"voice:room", "correlation_id":"assist:room",
+            "session_id":"session:one"
+        });
+        let (status, body) = call(
+            state.clone(),
+            "POST",
+            "/v1/voice/commands",
+            Some(&"o".repeat(32)),
+            Some(request.to_string()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["intent"]["device_id"], "ha:light.living");
+        assert_eq!(body["command"]["status"], "failed");
+        assert_eq!(
+            state
+                .ledger
+                .lock()
+                .await
+                .recent("pilot-home", 10)
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn a_room_reference_with_two_devices_asks_without_a_command() {
+        let mut state = test_state(None);
+        state.write_token = Some("o".repeat(32));
+        state.ha_config = Some(HaConfig {
+            websocket_url: "ws://127.0.0.1:1/api/websocket".into(),
+            token: "unused".into(),
+        });
+        state.inventory = Inventory::with(vec![
+            pilot_light("ha:light.one", "Prvé svetlo"),
+            pilot_light("ha:light.two", "Druhé svetlo"),
+        ]);
+        state.ha_registry = Registry::with(RegistrySnapshot {
+            area_of_device: [
+                ("ha:light.one".into(), "ha:living".into()),
+                ("ha:light.two".into(), "ha:living".into()),
+            ]
+            .into(),
+            ..Default::default()
+        });
+        let now = Utc::now();
+        voice_session::remember(
+            &*state.ledger.lock().await,
+            "pilot-home",
+            "session:one",
+            "pilot-owner",
+            "ha:living",
+            now,
+        )
+        .unwrap();
+        let request = serde_json::json!({
+            "household_id":"pilot-home", "transcript":"Zhasni tam",
+            "idempotency_key":"voice:room", "correlation_id":"assist:room",
+            "session_id":"session:one"
+        });
+        let (status, body) = call(
+            state.clone(),
+            "POST",
+            "/v1/voice/commands",
+            Some(&"o".repeat(32)),
+            Some(request.to_string()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(body["reason"], voice::SEVERAL_MATCHING_DEVICES);
+        assert_eq!(body["options"].as_array().unwrap().len(), 2);
+        assert!(state
+            .ledger
+            .lock()
+            .await
+            .recent("pilot-home", 10)
+            .unwrap()
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_room_reference_without_context_asks_without_a_command_and_forget_succeeds() {
+        let mut state = test_state(None);
+        state.write_token = Some("o".repeat(32));
+        state.ha_config = Some(HaConfig {
+            websocket_url: "ws://127.0.0.1:1/api/websocket".into(),
+            token: "unused".into(),
+        });
+        let request = serde_json::json!({
+            "household_id":"pilot-home", "transcript":"Zhasni tam",
+            "idempotency_key":"voice:room", "correlation_id":"assist:room",
+            "session_id":"session:one"
+        });
+        let (status, body) = call(
+            state.clone(),
+            "POST",
+            "/v1/voice/commands",
+            Some(&"o".repeat(32)),
+            Some(request.to_string()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(body["reason"], voice::SESSION_CONTEXT_MISSING);
+        assert!(state
+            .ledger
+            .lock()
+            .await
+            .recent("pilot-home", 10)
+            .unwrap()
+            .is_empty());
+
+        let forget = serde_json::json!({
+            "household_id":"pilot-home", "transcript":"Zabudni toto",
+            "idempotency_key":"voice:forget", "correlation_id":"assist:forget",
+            "session_id":"session:one"
+        });
+        let (status, body) = call(
+            state.clone(),
+            "POST",
+            "/v1/voice/commands",
+            Some(&"o".repeat(32)),
+            Some(forget.to_string()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["outcome"], "forgotten");
+        assert!(state
+            .ledger
+            .lock()
+            .await
+            .recent("pilot-home", 10)
+            .unwrap()
+            .is_empty());
     }
 
     #[tokio::test]
