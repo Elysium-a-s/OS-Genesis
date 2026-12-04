@@ -265,6 +265,12 @@ Odpoveď obsahuje aj `health.adapter`, `health.network` a `health.devices[]`. Ka
 
 Je to zámerne iný endpoint než `/health`. `/health` odpovedá na jednu otázku — či beží HTTP server — a musí zostať bez tokenu, pretože ho volá watchdog Supervisora. Stav prepojenia na Home Assistant je údaj o domácnosti, takže si žiada prístup; keby ho niesol `/health`, čítal by ho každý, kto sa dostane na port. A hlavne: zdravá jednotka nie je dôkaz dostupného Home Assistanta, takže jedna zelená kontrolka pre oboje by svietila nad inventárom, ktorý sa už nehýbe.
 
+## Prehľad upozornení (ELYSIUM-471)
+
+`GET /v1/alerts` pre člena domácnosti vracia otvorené kritické incidenty časovo obmedzeného prístupu samostatne a jeden nekritický záznam pre prebiehajúci výpadok HA. Identifikátor výpadku používa čas začiatku stavu prepojenia, ktorý sa pri opakovaných pokusoch nemení; čítanie preto nevyrába ďalšie upozornenia. Kritický neistý relock sa neschová do súhrnu. Owner môže cez `PUT /v1/alerts/preferences` s telom `{"proactive_suggestions_enabled":false}` trvalo vypnúť proaktívne návrhy; incidenty a výpadky ostanú viditeľné.
+
+Je to serverový prehľad, nie doručenie push notifikácie. Genesis zatiaľ nemá push kanál ani panelový runtime. Nasadenie a fyzické doručenie upozornenia treba overiť osobitne.
+
 ## Hlasový povel
 
 `POST /v1/voice/commands` vezme prepis reči a vykoná ho tou istou cestou ako panel. Rozpoznávanie reči patrí hlasovému rozhraniu — v pilote Home Assistant Assist — a **Genesis neprijíma zvuk**: telo požiadavky má iba text, neznáme polia sa zamietajú, takže požiadavku so zvukom nie je možné ani poslať. STT/TTS adaptér je samostatná úloha epicu.
