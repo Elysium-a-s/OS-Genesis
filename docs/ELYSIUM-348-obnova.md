@@ -50,6 +50,8 @@ Schéma v3 pridáva behy plánov a ich rezervované kroky. Prerušený beh sa po
 
 Schéma v4 pridáva históriu externých HA zmien pre simulátor. Staré udalosti sa spätne nedopĺňajú; rollback na v3 vyžaduje zálohu pred aktualizáciou.
 
+Schéma v5 pridáva nastavenie proaktívnych návrhov pre prehľad upozornení. Rollback na v4 vyžaduje zálohu pred aktualizáciou.
+
 ## Rollback
 
 Staršia verzia **odmietne otvoriť novšiu databázu** a skončí chybou `the database was written by a newer Genesis`. Je to zámer: keby sa spustila, pracovala by s obsahom, o ktorom nevie, a to je presne spôsob, ako sa stratia aktívne pravidlá — tichým prepísaním alebo ignorovaním.

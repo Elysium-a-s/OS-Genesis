@@ -17,7 +17,7 @@ use axum::{
 };
 use chrono::{DateTime, Utc};
 use genesis_core::{
-    adapter_health, backup,
+    adapter_health, alerts, backup,
     behavior_channel::{self, BehaviorChannel, SignedRequest},
     behavior_decision::{BehaviorDecision, Operation},
     grant::{self, AccessState},
@@ -266,6 +266,11 @@ fn app(state: AppState) -> Router {
         .route("/v1/plans/run", axum::routing::post(run_manual_plan))
         .route("/v1/plans/runs/{run_id}", get(get_plan_run))
         .route("/v1/diagnostics", get(diagnostics))
+        .route("/v1/alerts", get(list_alerts))
+        .route(
+            "/v1/alerts/preferences",
+            axum::routing::put(update_alert_preferences),
+        )
         .route(
             behavior_channel::DECISIONS_PATH,
             axum::routing::post(behavior_decision),
@@ -1366,6 +1371,49 @@ async fn diagnostics(
         health: adapter_health::assess(&link, &devices),
         home_assistant: link,
     }))
+}
+
+async fn list_alerts(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<alerts::AlertFeed>, StatusCode> {
+    principal(&headers, &state).await?;
+    let link = state.ha_link.status().await;
+    let ledger = state.ledger.lock().await;
+    let grants = grant::overview(&ledger, &state.household_id)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let proactive =
+        alerts::suggestions_enabled(&ledger, &state.household_id).map_err(map_ledger_error)?;
+    Ok(Json(alerts::build(&link, &grants, proactive)))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AlertPreferencesInput {
+    proactive_suggestions_enabled: bool,
+}
+
+async fn update_alert_preferences(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(input): Json<AlertPreferencesInput>,
+) -> Result<Json<alerts::AlertFeed>, StatusCode> {
+    household_owner(&headers, &state).await?;
+    let link = state.ha_link.status().await;
+    let ledger = state.ledger.lock().await;
+    alerts::set_suggestions_enabled(
+        &ledger,
+        &state.household_id,
+        input.proactive_suggestions_enabled,
+    )
+    .map_err(map_ledger_error)?;
+    let grants = grant::overview(&ledger, &state.household_id)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(alerts::build(
+        &link,
+        &grants,
+        input.proactive_suggestions_enabled,
+    )))
 }
 
 #[derive(Serialize)]
@@ -3374,6 +3422,50 @@ mod tests {
         )
         .await;
         assert_eq!(forbidden, StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn alert_preference_is_owner_only_and_persists_without_hiding_outage() {
+        let mut state = test_state(None);
+        state.write_token = Some("o".repeat(32));
+        state.guest_token = Some("g".repeat(32));
+        state.ha_link = Link::new(LinkState::Disconnected);
+        let input = serde_json::json!({"proactive_suggestions_enabled":false}).to_string();
+        let (guest, _) = call(
+            state.clone(),
+            "PUT",
+            "/v1/alerts/preferences",
+            Some(&"g".repeat(32)),
+            Some(input.clone()),
+        )
+        .await;
+        assert_eq!(guest, StatusCode::FORBIDDEN);
+        let (updated, feed) = call(
+            state.clone(),
+            "PUT",
+            "/v1/alerts/preferences",
+            Some(&"o".repeat(32)),
+            Some(input),
+        )
+        .await;
+        assert_eq!(updated, StatusCode::OK);
+        assert_eq!(feed["proactive_suggestions_enabled"], false);
+        assert_eq!(feed["noncritical"].as_array().unwrap().len(), 1);
+        assert!(feed["suggestions"].as_array().unwrap().is_empty());
+        let (read, repeated) = call(
+            state.clone(),
+            "GET",
+            "/v1/alerts",
+            Some(&"g".repeat(32)),
+            None,
+        )
+        .await;
+        assert_eq!(read, StatusCode::OK);
+        assert_eq!(
+            repeated["noncritical"][0]["alert_id"],
+            feed["noncritical"][0]["alert_id"]
+        );
+        assert_eq!(repeated["proactive_suggestions_enabled"], false);
     }
 
     #[tokio::test]
