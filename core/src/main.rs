@@ -17,7 +17,7 @@ use axum::{
 };
 use chrono::{DateTime, Utc};
 use genesis_core::{
-    backup,
+    adapter_health, backup,
     behavior_channel::{self, BehaviorChannel, SignedRequest},
     behavior_decision::{BehaviorDecision, Operation},
     grant::{self, AccessState},
@@ -1332,6 +1332,7 @@ async fn simulate_rules(
 struct Diagnostics {
     unit: UnitDiagnostics,
     home_assistant: LinkStatus,
+    health: adapter_health::AdapterHealth,
 }
 
 #[derive(Serialize)]
@@ -1354,13 +1355,16 @@ async fn diagnostics(
     headers: HeaderMap,
 ) -> Result<Json<Diagnostics>, StatusCode> {
     principal(&headers, &state).await?;
+    let link = state.ha_link.status().await;
+    let devices = state.inventory.devices().await;
     Ok(Json(Diagnostics {
         unit: UnitDiagnostics {
             version: env!("CARGO_PKG_VERSION"),
             household_id: state.household_id.clone(),
             home_assistant_configured: state.ha_config.is_some(),
         },
-        home_assistant: state.ha_link.status().await,
+        health: adapter_health::assess(&link, &devices),
+        home_assistant: link,
     }))
 }
 
@@ -3405,6 +3409,10 @@ mod tests {
         assert_eq!(body["home_assistant"]["last_error"], Value::Null);
         assert_eq!(body["home_assistant"]["last_inventory_at"], Value::Null);
         assert_eq!(body["unit"]["household_id"], "pilot-home");
+        assert_eq!(
+            body["health"]["adapter"]["reason_code"],
+            "ha_not_configured"
+        );
     }
 
     #[tokio::test]
@@ -3422,6 +3430,10 @@ mod tests {
         assert_eq!(body["unit"]["home_assistant_configured"], true);
         assert_eq!(body["home_assistant"]["state"], "disconnected");
         assert_eq!(body["home_assistant"]["last_inventory_devices"], 0);
+        assert_eq!(
+            body["health"]["adapter"]["reason_code"],
+            "ha_connection_lost"
+        );
         // Diagnostika nesmie vydať ani adresu, ani token prepojenia.
         let serialized = body.to_string();
         assert!(!serialized.contains("supervisor-token"));

@@ -261,6 +261,8 @@ Log z tohto endpointu obsahuje iba kategóriu odmietnutia. Ani podpis, ani telo,
 
 `state` je `not_configured`, `connecting`, `connected` alebo `disconnected`. `connected` znamená načítaný celý inventár, nie otvorený socket. `since` sa pri opakovaných pokusoch nehýbe, takže sa z neho dá prečítať dĺžka výpadku. `last_error` je iba kategória (`connection`, `authentication`, `protocol`, `disconnected`) — adresa ani token sa do diagnostiky nedostanú.
 
+Odpoveď obsahuje aj `health.adapter`, `health.network` a `health.devices[]`. Každý nález má `status`, strojový `reason_code`, krátke vysvetlenie a `suggested_action`. Nedostupný hub (`hub_unreachable`), odmietnutý token (`credentials_rejected`) a zariadenie nahlásené ako nedostupné (`device_unavailable`) sú odlíšené. Pri odmietnutom tokene HA neposkytuje spoľahlivý dôkaz, či vypršal alebo bol zneplatnený, preto diagnostika tvrdí iba „odmietnutý“ a navrhuje kontrolu platnosti. `network_or_hub_unreachable` tiež nepripisuje príčinu sieti bez dôkazu. `automatic_action` je vždy `null`: tieto návrhy nič automaticky nereštartujú, neobnovujú ani neodosielajú povel. Neskorší automatický zásah bude vyžadovať explicitne povolený idempotentný krok.
+
 Je to zámerne iný endpoint než `/health`. `/health` odpovedá na jednu otázku — či beží HTTP server — a musí zostať bez tokenu, pretože ho volá watchdog Supervisora. Stav prepojenia na Home Assistant je údaj o domácnosti, takže si žiada prístup; keby ho niesol `/health`, čítal by ho každý, kto sa dostane na port. A hlavne: zdravá jednotka nie je dôkaz dostupného Home Assistanta, takže jedna zelená kontrolka pre oboje by svietila nad inventárom, ktorý sa už nehýbe.
 
 ## Hlasový povel
