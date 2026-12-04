@@ -81,7 +81,9 @@ pub fn build(link: &LinkStatus, grants: &[AccessState], proactive: bool) -> Aler
     });
 
     let mut noncritical = Vec::new();
-    let mut suggestions = Vec::new();
+    // Suggestions are claimed through POST /v1/voice/suggestions/next. A GET
+    // must not repeatedly present the same proactive proposal.
+    let suggestions = Vec::new();
     if link.state == LinkState::Disconnected {
         noncritical.push(Alert {
             alert_id: format!("ha-outage:{}", link.since),
@@ -91,9 +93,6 @@ pub fn build(link: &LinkStatus, grants: &[AccessState], proactive: bool) -> Aler
             decision_id: None,
             message: "Home Assistant connection is unavailable; repeated retries are one ongoing outage.",
         });
-        if proactive {
-            suggestions.push("Check Home Assistant and the local network connection.");
-        }
     }
     AlertFeed {
         proactive_suggestions_enabled: proactive,
