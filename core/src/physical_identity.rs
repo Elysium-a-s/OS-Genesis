@@ -172,13 +172,15 @@ pub fn confirm(
         (&proposal.second, &proposal.first)
     };
     ledger.connection().execute(
-        "UPDATE physical_endpoints SET physical_id = ?1 WHERE household_id = ?2 AND physical_id = ?3",
-        params![keep.physical_id, household_id, join.physical_id],
-    )?;
-    ledger.connection().execute(
-        "UPDATE physical_endpoints SET preferred = CASE WHEN endpoint_id = ?1 THEN 1 ELSE 0 END
-         WHERE household_id = ?2 AND physical_id = ?3",
-        params![keep_endpoint_id, household_id, keep.physical_id],
+        "UPDATE physical_endpoints SET physical_id = ?1,
+           preferred = CASE WHEN endpoint_id = ?4 THEN 1 ELSE 0 END
+         WHERE household_id = ?2 AND physical_id IN (?1, ?3)",
+        params![
+            keep.physical_id,
+            household_id,
+            join.physical_id,
+            keep_endpoint_id
+        ],
     )?;
     Ok(true)
 }
