@@ -21,6 +21,7 @@ use genesis_core::{
     behavior_channel::{self, BehaviorChannel, SignedRequest},
     behavior_decision::{BehaviorDecision, Operation},
     grant::{self, AccessState},
+    guest_grant,
     ha::{self, HaConfig, Inventory, Link, LinkState, LinkStatus, Registry, RegistrySnapshot},
     ha_command::{self, ExecutionError},
     identity::{self, Role},
@@ -306,6 +307,13 @@ fn app(state: AppState) -> Router {
         .route("/v1/pairings", axum::routing::post(create_pairing))
         .route("/v1/pairings/redeem", axum::routing::post(redeem_pairing))
         .route("/v1/credentials", get(list_credentials))
+        .route("/v1/guest/grants", get(list_guest_grants))
+        .route("/v1/guest/audit", get(guest_audit))
+        .route("/v1/guest/commands", axum::routing::post(guest_command))
+        .route(
+            "/v1/guest/grants/{credential_id}/{device_id}",
+            axum::routing::put(grant_guest_scope).delete(revoke_guest_scope),
+        )
         .route(
             "/v1/backup",
             axum::routing::post(create_backup).get(list_backups),
@@ -930,6 +938,180 @@ async fn revoke_credential(
     }
     tracing::info!(credential_id = %credential_id, "credential revoked");
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NewGuestScope {
+    capability_id: String,
+    expires_at: String,
+}
+
+async fn grant_guest_scope(
+    State(state): State<AppState>,
+    Path((credential_id, device_id)): Path<(String, String)>,
+    headers: HeaderMap,
+    Json(input): Json<NewGuestScope>,
+) -> Result<StatusCode, StatusCode> {
+    let owner = household_owner(&headers, &state).await?;
+    if input.capability_id != "power"
+        || !valid_opaque_id(&device_id)
+        || !valid_opaque_id(&credential_id)
+        || !input.expires_at.ends_with('Z')
+        || state.sensitive_devices.contains(&device_id)
+    {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let expires_at = DateTime::parse_from_rfc3339(&input.expires_at)
+        .map_err(|_| StatusCode::BAD_REQUEST)?
+        .with_timezone(&Utc);
+    let known = state.inventory.devices().await.into_iter().any(|device| {
+        device.device_id == device_id && device.capability_id == "power" && device.writable
+    });
+    if !known {
+        return Err(StatusCode::UNPROCESSABLE_ENTITY);
+    }
+    let ledger = state.ledger.lock().await;
+    let created = guest_grant::grant(
+        &ledger,
+        &state.household_id,
+        &credential_id,
+        &device_id,
+        expires_at,
+        &owner.actor_id,
+        Utc::now(),
+    )
+    .map_err(map_ledger_error)?;
+    if !created {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn revoke_guest_scope(
+    State(state): State<AppState>,
+    Path((credential_id, device_id)): Path<(String, String)>,
+    headers: HeaderMap,
+) -> Result<StatusCode, StatusCode> {
+    household_owner(&headers, &state).await?;
+    let ledger = state.ledger.lock().await;
+    if !guest_grant::revoke(
+        &ledger,
+        &state.household_id,
+        &credential_id,
+        &device_id,
+        Utc::now(),
+    )
+    .map_err(map_ledger_error)?
+    {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn list_guest_grants(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<guest_grant::GrantView>>, StatusCode> {
+    household_owner(&headers, &state).await?;
+    let ledger = state.ledger.lock().await;
+    guest_grant::list(&ledger, &state.household_id)
+        .map(Json)
+        .map_err(map_ledger_error)
+}
+
+async fn guest_audit(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<guest_grant::AuditEvent>>, StatusCode> {
+    household_owner(&headers, &state).await?;
+    let ledger = state.ledger.lock().await;
+    guest_grant::audit_trail(&ledger, &state.household_id)
+        .map(Json)
+        .map_err(map_ledger_error)
+}
+
+async fn guest_command(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(input): Json<NewCommand>,
+) -> Result<Json<Snapshot>, StatusCode> {
+    let caller = principal(&headers, &state).await?;
+    if caller.role != Role::Guest || input.household_id != state.household_id {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let credential_id = caller.credential_id.ok_or(StatusCode::FORBIDDEN)?;
+    let now = Utc::now();
+    let mut ledger = state.ledger.lock().await;
+    match guest_grant::allowed(
+        &ledger,
+        &state.household_id,
+        &credential_id,
+        &input.device_id,
+        now,
+    )
+    .map_err(map_ledger_error)?
+    {
+        Ok(()) => {}
+        Err(reason) => {
+            guest_grant::audit(
+                &ledger,
+                &state.household_id,
+                &credential_id,
+                &input.device_id,
+                reason.as_str(),
+                now,
+            )
+            .map_err(map_ledger_error)?;
+            return Err(StatusCode::FORBIDDEN);
+        }
+    }
+    if state.sensitive_devices.contains(&input.device_id) {
+        guest_grant::audit(
+            &ledger,
+            &state.household_id,
+            &credential_id,
+            &input.device_id,
+            "sensitive_device",
+            now,
+        )
+        .map_err(map_ledger_error)?;
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let ha_config = state
+        .ha_config
+        .as_ref()
+        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    let snapshot = ha_command::run_power_command(
+        ha_config,
+        &state.inventory,
+        &mut ledger,
+        CommandRequest {
+            household_id: input.household_id,
+            command_id: format!("cmd:{}", Uuid::new_v4()),
+            device_id: input.device_id.clone(),
+            capability_id: "power".into(),
+            value: Value::Bool(input.value),
+            actor: Actor {
+                actor_type: ActorType::User,
+                actor_id: caller.actor_id,
+            },
+            idempotency_key: input.idempotency_key,
+            correlation_id: input.correlation_id,
+        },
+    )
+    .await
+    .map_err(map_execution_error)?;
+    guest_grant::audit(
+        &ledger,
+        &state.household_id,
+        &credential_id,
+        &input.device_id,
+        "command_submitted",
+        now,
+    )
+    .map_err(map_ledger_error)?;
+    Ok(Json(snapshot))
 }
 
 /// Vypíše konzistentnú zálohu databázy.
@@ -3400,6 +3582,127 @@ mod tests {
         )
         .await;
         assert_eq!(created, StatusCode::CREATED);
+    }
+
+    #[tokio::test]
+    async fn guest_scope_is_device_bound_and_revocation_blocks_a_new_command() {
+        let mut state = test_state(None);
+        state.write_token = Some("o".repeat(32));
+        state.inventory = Inventory::with(vec![
+            pilot_light("ha:light.one", "One"),
+            pilot_light("ha:light.two", "Two"),
+        ]);
+        state.ha_config = Some(HaConfig {
+            websocket_url: "ws://127.0.0.1:1/api/websocket".into(),
+            token: "unused".into(),
+        });
+        let issued = {
+            let mut ledger = state.ledger.lock().await;
+            let pairing = identity::start_pairing(
+                &mut ledger,
+                "pilot-home",
+                Role::Guest,
+                "guest:one",
+                "pilot-owner",
+                Utc::now(),
+            )
+            .unwrap();
+            identity::redeem(&mut ledger, "pilot-home", &pairing.code, Utc::now())
+                .unwrap()
+                .unwrap()
+        };
+        let scope_path = format!("/v1/guest/grants/{}/ha:light.one", issued.credential_id);
+        let expiry = (Utc::now() + chrono::Duration::hours(1)).to_rfc3339();
+        let (granted, _) = call(state.clone(), "PUT", &scope_path, Some(&"o".repeat(32)),
+            Some(serde_json::json!({"capability_id":"power","expires_at":expiry.replace("+00:00", "Z")}).to_string())).await;
+        assert_eq!(granted, StatusCode::NO_CONTENT);
+        let command = |device: &str, key: &str| {
+            serde_json::json!({
+                "household_id":"pilot-home", "device_id":device, "value":false,
+                "idempotency_key":key, "correlation_id":key
+            })
+            .to_string()
+        };
+        let (other, _) = call(
+            state.clone(),
+            "POST",
+            "/v1/guest/commands",
+            Some(&issued.token),
+            Some(command("ha:light.two", "guest:other")),
+        )
+        .await;
+        assert_eq!(other, StatusCode::FORBIDDEN);
+        let (allowed, snapshot) = call(
+            state.clone(),
+            "POST",
+            "/v1/guest/commands",
+            Some(&issued.token),
+            Some(command("ha:light.one", "guest:first")),
+        )
+        .await;
+        assert_eq!(allowed, StatusCode::OK);
+        assert_eq!(snapshot["status"], "failed");
+        let (revoked, _) = call(
+            state.clone(),
+            "DELETE",
+            &scope_path,
+            Some(&"o".repeat(32)),
+            None,
+        )
+        .await;
+        assert_eq!(revoked, StatusCode::NO_CONTENT);
+        let (blocked, _) = call(
+            state.clone(),
+            "POST",
+            "/v1/guest/commands",
+            Some(&issued.token),
+            Some(command("ha:light.one", "guest:second")),
+        )
+        .await;
+        assert_eq!(blocked, StatusCode::FORBIDDEN);
+        assert_eq!(
+            state
+                .ledger
+                .lock()
+                .await
+                .recent("pilot-home", 10)
+                .unwrap()
+                .len(),
+            1
+        );
+        let (audit_status, audit) = call(
+            state.clone(),
+            "GET",
+            "/v1/guest/audit",
+            Some(&"o".repeat(32)),
+            None,
+        )
+        .await;
+        assert_eq!(audit_status, StatusCode::OK);
+        assert!(audit
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["reason"] == "scope_revoked"));
+        let credential_path = format!("/v1/credentials/{}", issued.credential_id);
+        let (revoked_token, _) = call(
+            state.clone(),
+            "DELETE",
+            &credential_path,
+            Some(&"o".repeat(32)),
+            None,
+        )
+        .await;
+        assert_eq!(revoked_token, StatusCode::NO_CONTENT);
+        let (unauthorized, _) = call(
+            state,
+            "POST",
+            "/v1/guest/commands",
+            Some(&issued.token),
+            Some(command("ha:light.one", "guest:third")),
+        )
+        .await;
+        assert_eq!(unauthorized, StatusCode::UNAUTHORIZED);
     }
 
     #[tokio::test]

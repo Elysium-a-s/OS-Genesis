@@ -4,6 +4,7 @@ pub mod backup;
 pub mod behavior_channel;
 pub mod behavior_decision;
 pub mod grant;
+pub mod guest_grant;
 pub mod ha;
 pub mod ha_command;
 pub mod identity;

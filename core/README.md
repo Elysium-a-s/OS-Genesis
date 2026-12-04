@@ -353,6 +353,12 @@ Párovanie aj odobranie je **iba pre vlastníka**; member, guest a service dosta
 
 Vydaná kreditíva nesie `actor_id`, takže `GET /v1/me`, execution ledger aj hlasový audit hovoria **kto**, nie iba akou rolou. Prehľad kreditív ukazuje `issued_at`, `last_used_at`, `revoked_at` a `revoked_by`, aby sa dalo rozhodnúť, čo je ešte potrebné.
 
+### Časovo obmedzený hosťovský povel (ELYSIUM-482)
+
+Hosťovská kreditíva z párovania je sama osebe iba na čítanie. Owner môže cez `PUT /v1/guest/grants/{credential_id}/{device_id}` prideliť konkrétnemu vydanému hosťovi capability `power` s UTC `expires_at` najviac sedem dní vopred. Cieľ musí byť známe zapisovateľné zariadenie a nesmie byť označené za citlivé. `GET /v1/guest/grants` ukáže rozsah a `DELETE` na tom istom cieli ho odoberie. Bootstrap `GENESIS_GUEST_TOKEN` takéto oprávnenie nedostane, pretože nemá individuálnu kreditívu.
+
+Hosť posiela `POST /v1/guest/commands` s rovnakým telom ako bežný `power` povel. Server pri **každom** povele znovu skontroluje kreditívu, domácnosť, cieľ, expiráciu aj revokáciu pod zámkom ledgeru. Povel mimo rozsahu dostane 403 a dôvod je v owner-only `GET /v1/guest/audit`; po revokácii celej kreditívy ďalšia požiadavka dostane 401. Samotné vykonanie používa existujúci idempotentný HA command ledger a prizná aj `failed` či `unknown`. Oprávnenie sa nevzťahuje na hlasové ani všeobecné command API. Žiadny povel sa pri expiracii alebo revokácii automaticky neopakuje.
+
 ### Tajomstvá
 
 V databáze je z kódu aj z tokenu iba SHA-256 odtlačok. Ani úplný výpis tabuliek nedá hodnotu, ktorou sa dá vojsť, a Genesis token nedokáže zopakovať — kto ho stratí, spraví nové párovanie. Do logu sa píše `pairing_id`, `credential_id`, rola a aktér; kód ani token nikdy. V Gite nie je ani jedno, pretože obe vznikajú až za behu.
@@ -365,7 +371,7 @@ Kreditíva nesie domácnosť, pre ktorú bola vydaná. Jednotka prijme iba kredi
 
 ### Limity
 
-Tokeny z konfigurácie zostávajú a sú prvé v poradí — sú bootstrapom, ktorým vlastník vôbec spustí prvé párovanie, a pilotný Home Assistant app ich nastavuje v možnostiach. Odobrať sa nedajú inak než zmenou konfigurácie a reštartom; kým sú nastavené, sú to plnohodnotné prístupy bez záznamu o vydaní. Vydané kreditívy nemajú expiráciu, iba odobranie. Výmena kódu nemá rate limiting — kód má vyše sto bitov entropie, takže hádanie nie je cesta, ale keby sa mal kód niekedy zadávať rukou, a teda skrátiť, rate limiting sa stane podmienkou. Rotácia tokenu je dnes „vydaj nový, odober starý", nie samostatný tok.
+Tokeny z konfigurácie zostávajú a sú prvé v poradí — sú bootstrapom, ktorým vlastník vôbec spustí prvé párovanie, a pilotný Home Assistant app ich nastavuje v možnostiach. Odobrať sa nedajú inak než zmenou konfigurácie a reštartom; kým sú nastavené, sú to plnohodnotné prístupy bez záznamu o vydaní. Vydané kreditívy nemajú expiráciu, iba odobranie; hosťovské oprávnenie na povel expiráciu má. Výmena kódu nemá rate limiting — kód má vyše sto bitov entropie, takže hádanie nie je cesta, ale keby sa mal kód niekedy zadávať rukou, a teda skrátiť, rate limiting sa stane podmienkou. Rotácia tokenu je dnes „vydaj nový, odober starý", nie samostatný tok.
 
 ## Záloha, aktualizácia a obnova
 
