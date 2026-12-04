@@ -277,6 +277,8 @@ Je to serverový prehľad, nie doručenie push notifikácie. Genesis zatiaľ nem
 
 Voliteľné `session_id` viaže krátky hlasový kontext na domácnosť a autentifikovaného aktéra. Po jednoznačne vyriešenom povele si Genesis na päť minút pamätá iba identifikátor miestnosti z HA registra, nie prepis či audio. Nadväzujúce „zhasni tam“ použije aktuálny inventár tej miestnosti; ak relácia chýba, vypršala, patrí inému aktérovi alebo je v miestnosti viac zariadení, vráti doplňujúcu otázku bez povelu. „Zabudni toto“ s `session_id` vymaže kontext. Bez `session_id` ostáva doterajšie jednovetové správanie. Fyzický hlasový pilot a STT/TTS nie sú týmto overené.
 
+Dlhodobá hlasová pamäť je samostatná tabuľka `voice_memory`, oddelená od audio/prepisov a Behavior údajov. Owner môže uložiť len typ `room_name` alebo `preference` cez `PUT /v1/voice/memory/{key}` s výslovným `approved: true`; `GET /v1/voice/memory` a `/export` vrátia verziovaný prehľad, `DELETE` na položke alebo kolekcii ju zmaže. Otázka „Ako voláš obývačku“ číta schválený kľúč `living_room_name`; po jeho zmazaní odpovie, že si názov nepamätá, bez zápisu povelu. `PUT /v1/voice/memory/profile` nastavuje `child_profile`. Externý prenos je v tomto runtime vypnutý aj pre detský profil; žiadny export sám neposiela dáta mimo jednotky. Táto implementácia nepredstavuje overenie fyzického hlasového rozhrania ani detského profilu v paneli.
+
 ```json
 {
   "household_id": "pilot-home",

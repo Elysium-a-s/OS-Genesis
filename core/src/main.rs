@@ -30,7 +30,7 @@ use genesis_core::{
     rule_portability::{self, PortableRule},
     rule_simulation,
     rule_trigger::{self, RuleTrigger, Trigger},
-    voice, voice_session,
+    voice, voice_memory, voice_session,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -286,6 +286,19 @@ fn app(state: AppState) -> Router {
             axum::routing::post(voice_confirmation),
         )
         .route("/v1/voice/audit", get(voice_audit))
+        .route(
+            "/v1/voice/memory",
+            get(list_voice_memory).delete(clear_voice_memory),
+        )
+        .route("/v1/voice/memory/export", get(list_voice_memory))
+        .route(
+            "/v1/voice/memory/profile",
+            axum::routing::put(update_voice_profile),
+        )
+        .route(
+            "/v1/voice/memory/{key}",
+            axum::routing::put(put_voice_memory).delete(delete_voice_memory),
+        )
         .route("/v1/pairings", axum::routing::post(create_pairing))
         .route("/v1/pairings/redeem", axum::routing::post(redeem_pairing))
         .route("/v1/credentials", get(list_credentials))
@@ -1019,6 +1032,27 @@ async fn voice_command(
         return Err(StatusCode::BAD_REQUEST);
     }
     let now = Utc::now();
+    if let Some(key) = voice::memory_query_key(transcript) {
+        let ledger = state.ledger.lock().await;
+        let value =
+            voice_memory::get(&ledger, &state.household_id, key).map_err(map_ledger_error)?;
+        let explanation = if value.is_some() {
+            voice::Explanation {
+                code: "memory_found",
+                message: "Takto si pamätám názov obývačky.",
+            }
+        } else {
+            voice::Explanation {
+                code: "memory_forgotten",
+                message: "Názov obývačky si nepamätám.",
+            }
+        };
+        return Ok(answer(voice::Outcome::MemoryAnswer {
+            key,
+            value,
+            explanation,
+        }));
+    }
     if voice::is_forget_request(transcript) {
         let session_id = input.session_id.as_deref().ok_or(StatusCode::BAD_REQUEST)?;
         let ledger = state.ledger.lock().await;
@@ -1168,10 +1202,97 @@ async fn voice_audit(
         })
 }
 
+async fn list_voice_memory(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<voice_memory::Export>, StatusCode> {
+    household_owner(&headers, &state).await?;
+    let ledger = state.ledger.lock().await;
+    voice_memory::export(&ledger, &state.household_id)
+        .map(Json)
+        .map_err(map_ledger_error)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct VoiceMemoryInput {
+    kind: voice_memory::Kind,
+    value: String,
+    approved: bool,
+}
+
+async fn put_voice_memory(
+    State(state): State<AppState>,
+    Path(key): Path<String>,
+    headers: HeaderMap,
+    Json(input): Json<VoiceMemoryInput>,
+) -> Result<Json<voice_memory::Export>, StatusCode> {
+    household_owner(&headers, &state).await?;
+    let ledger = state.ledger.lock().await;
+    voice_memory::put(
+        &ledger,
+        &state.household_id,
+        &key,
+        input.kind,
+        &input.value,
+        input.approved,
+    )
+    .map_err(map_ledger_error)?;
+    voice_memory::export(&ledger, &state.household_id)
+        .map(Json)
+        .map_err(map_ledger_error)
+}
+
+async fn delete_voice_memory(
+    State(state): State<AppState>,
+    Path(key): Path<String>,
+    headers: HeaderMap,
+) -> Result<Json<voice_memory::Export>, StatusCode> {
+    household_owner(&headers, &state).await?;
+    let ledger = state.ledger.lock().await;
+    voice_memory::delete(&ledger, &state.household_id, Some(&key)).map_err(map_ledger_error)?;
+    voice_memory::export(&ledger, &state.household_id)
+        .map(Json)
+        .map_err(map_ledger_error)
+}
+
+async fn clear_voice_memory(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<voice_memory::Export>, StatusCode> {
+    household_owner(&headers, &state).await?;
+    let ledger = state.ledger.lock().await;
+    voice_memory::delete(&ledger, &state.household_id, None).map_err(map_ledger_error)?;
+    voice_memory::export(&ledger, &state.household_id)
+        .map(Json)
+        .map_err(map_ledger_error)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct VoiceProfileInput {
+    child_profile: bool,
+}
+
+async fn update_voice_profile(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(input): Json<VoiceProfileInput>,
+) -> Result<Json<voice_memory::Export>, StatusCode> {
+    household_owner(&headers, &state).await?;
+    let ledger = state.ledger.lock().await;
+    voice_memory::set_child_profile(&ledger, &state.household_id, input.child_profile)
+        .map_err(map_ledger_error)?;
+    voice_memory::export(&ledger, &state.household_id)
+        .map(Json)
+        .map_err(map_ledger_error)
+}
+
 /// Stavový kód k výsledku. Vykonaný povel alebo zabudnutie relácie je 200;
 /// nejasný povel sa nesmie dať pochopiť ako hotovo.
 fn answer(outcome: voice::Outcome) -> (StatusCode, Json<voice::Outcome>) {
     let status = match &outcome {
+        voice::Outcome::MemoryAnswer { .. } => StatusCode::OK,
         voice::Outcome::Forgotten { .. } => StatusCode::OK,
         voice::Outcome::Executed { .. } => StatusCode::OK,
         voice::Outcome::ConfirmationRequired { .. } => StatusCode::ACCEPTED,
@@ -2383,6 +2504,107 @@ mod tests {
             .await
             .unwrap()
             .status()
+    }
+
+    #[tokio::test]
+    async fn approved_voice_memory_exports_deletes_and_changes_the_answer() {
+        let mut state = test_state(None);
+        state.write_token = Some("o".repeat(32));
+        state.guest_token = Some("g".repeat(32));
+        let entry = serde_json::json!({"kind":"room_name","value":"Salón","approved":true});
+        let (guest, _) = call(
+            state.clone(),
+            "PUT",
+            "/v1/voice/memory/living_room_name",
+            Some(&"g".repeat(32)),
+            Some(entry.to_string()),
+        )
+        .await;
+        assert_eq!(guest, StatusCode::FORBIDDEN);
+        let unapproved = serde_json::json!({"kind":"room_name","value":"Salón","approved":false});
+        let (bad, _) = call(
+            state.clone(),
+            "PUT",
+            "/v1/voice/memory/living_room_name",
+            Some(&"o".repeat(32)),
+            Some(unapproved.to_string()),
+        )
+        .await;
+        assert_eq!(bad, StatusCode::BAD_REQUEST);
+        let (stored, _) = call(
+            state.clone(),
+            "PUT",
+            "/v1/voice/memory/living_room_name",
+            Some(&"o".repeat(32)),
+            Some(entry.to_string()),
+        )
+        .await;
+        assert_eq!(stored, StatusCode::OK);
+        let (exported, memory) = call(
+            state.clone(),
+            "GET",
+            "/v1/voice/memory/export",
+            Some(&"o".repeat(32)),
+            None,
+        )
+        .await;
+        assert_eq!(exported, StatusCode::OK);
+        assert_eq!(memory["items"][0]["value"], "Salón");
+        assert_eq!(memory["external_transfer_enabled"], false);
+
+        let question = serde_json::json!({
+            "household_id":"pilot-home", "transcript":"Ako voláš obývačku",
+            "idempotency_key":"voice:memory", "correlation_id":"assist:memory"
+        });
+        let (known, answer) = call(
+            state.clone(),
+            "POST",
+            "/v1/voice/commands",
+            Some(&"o".repeat(32)),
+            Some(question.to_string()),
+        )
+        .await;
+        assert_eq!(known, StatusCode::OK);
+        assert_eq!(answer["value"], "Salón");
+        let (deleted, _) = call(
+            state.clone(),
+            "DELETE",
+            "/v1/voice/memory/living_room_name",
+            Some(&"o".repeat(32)),
+            None,
+        )
+        .await;
+        assert_eq!(deleted, StatusCode::OK);
+        let (forgotten, answer) = call(
+            state.clone(),
+            "POST",
+            "/v1/voice/commands",
+            Some(&"o".repeat(32)),
+            Some(question.to_string()),
+        )
+        .await;
+        assert_eq!(forgotten, StatusCode::OK);
+        assert_eq!(answer["value"], Value::Null);
+        assert_eq!(answer["explanation"]["code"], "memory_forgotten");
+        assert!(state
+            .ledger
+            .lock()
+            .await
+            .recent("pilot-home", 10)
+            .unwrap()
+            .is_empty());
+
+        let (profiled, profile) = call(
+            state,
+            "PUT",
+            "/v1/voice/memory/profile",
+            Some(&"o".repeat(32)),
+            Some(serde_json::json!({"child_profile":true}).to_string()),
+        )
+        .await;
+        assert_eq!(profiled, StatusCode::OK);
+        assert_eq!(profile["child_profile"], true);
+        assert_eq!(profile["external_transfer_enabled"], false);
     }
 
     #[tokio::test]
