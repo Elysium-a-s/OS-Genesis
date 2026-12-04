@@ -271,6 +271,8 @@ Je to zámerne iný endpoint než `/health`. `/health` odpovedá na jednu otázk
 
 Je to serverový prehľad, nie doručenie push notifikácie. Genesis zatiaľ nemá push kanál ani panelový runtime. Nasadenie a fyzické doručenie upozornenia treba overiť osobitne.
 
+`POST /v1/voice/suggestions/next` môže pri prebiehajúcom výpadku HA vydať jeden doložený proaktívny návrh. Odpoveď nesie dôvod, stav spojenia, čas začiatku výpadku, posledný čas inventára a `action_executed: false`. Návrh rovnakého dôvodu sa vydá najviac raz za 24 hodín a počas toho istého výpadku len raz; limit sa ukladá do SQLite. Pri vypnutých proaktívnych návrhoch sa nevráti nič. `GET /v1/alerts` už návrh neopakuje pri každom čítaní. Tento endpoint vyžaduje, aby si klient návrh výslovne vyžiadal; push doručenie ani automatické vykonanie akcie tu nie je.
+
 ## Hlasový povel
 
 `POST /v1/voice/commands` vezme prepis reči a vykoná ho tou istou cestou ako panel. Rozpoznávanie reči patrí hlasovému rozhraniu — v pilote Home Assistant Assist — a **Genesis neprijíma zvuk**: telo požiadavky má iba text, neznáme polia sa zamietajú, takže požiadavku so zvukom nie je možné ani poslať. STT/TTS adaptér je samostatná úloha epicu.

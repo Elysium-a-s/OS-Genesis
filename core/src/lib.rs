@@ -9,6 +9,7 @@ pub mod ha_command;
 pub mod identity;
 pub mod ledger;
 pub mod plan_run;
+pub mod proactive;
 pub mod rule_plan;
 pub mod rule_portability;
 pub mod rule_simulation;

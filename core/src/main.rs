@@ -25,7 +25,7 @@ use genesis_core::{
     ha_command::{self, ExecutionError},
     identity::{self, Role},
     ledger::{Actor, ActorType, CommandRequest, Ledger, LedgerError, Snapshot, Status},
-    plan_run,
+    plan_run, proactive,
     rule_plan::{self, Plan, Rejection},
     rule_portability::{self, PortableRule},
     rule_simulation,
@@ -286,6 +286,10 @@ fn app(state: AppState) -> Router {
             axum::routing::post(voice_confirmation),
         )
         .route("/v1/voice/audit", get(voice_audit))
+        .route(
+            "/v1/voice/suggestions/next",
+            axum::routing::post(next_voice_suggestion),
+        )
         .route(
             "/v1/voice/memory",
             get(list_voice_memory).delete(clear_voice_memory),
@@ -1200,6 +1204,18 @@ async fn voice_audit(
             tracing::error!(%error, "reading the voice audit failed");
             StatusCode::INTERNAL_SERVER_ERROR
         })
+}
+
+async fn next_voice_suggestion(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Option<proactive::Suggestion>>, StatusCode> {
+    principal(&headers, &state).await?;
+    let link = state.ha_link.status().await;
+    let ledger = state.ledger.lock().await;
+    proactive::claim(&ledger, &state.household_id, &link, Utc::now())
+        .map(Json)
+        .map_err(map_ledger_error)
 }
 
 async fn list_voice_memory(
@@ -3889,6 +3905,42 @@ mod tests {
         )
         .await;
         assert_eq!(forbidden, StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn proactive_suggestion_is_claimed_once_with_evidence_and_no_command() {
+        let mut state = test_state(None);
+        state.write_token = Some("o".repeat(32));
+        state.ha_link = Link::new(LinkState::Disconnected);
+        let (first, suggestion) = call(
+            state.clone(),
+            "POST",
+            "/v1/voice/suggestions/next",
+            Some(&"o".repeat(32)),
+            None,
+        )
+        .await;
+        assert_eq!(first, StatusCode::OK);
+        assert_eq!(suggestion["source"], "home_assistant_link");
+        assert_eq!(suggestion["observed_link_state"], "disconnected");
+        assert_eq!(suggestion["action_executed"], false);
+        let (second, repeated) = call(
+            state.clone(),
+            "POST",
+            "/v1/voice/suggestions/next",
+            Some(&"o".repeat(32)),
+            None,
+        )
+        .await;
+        assert_eq!(second, StatusCode::OK);
+        assert_eq!(repeated, Value::Null);
+        assert!(state
+            .ledger
+            .lock()
+            .await
+            .recent("pilot-home", 10)
+            .unwrap()
+            .is_empty());
     }
 
     #[tokio::test]
