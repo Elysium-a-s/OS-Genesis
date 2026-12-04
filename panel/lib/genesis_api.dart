@@ -36,6 +36,7 @@ class GenesisDevice {
     this.stateSource,
     this.areaId,
     this.areaName,
+    this.physicalDeviceId,
   });
 
   final String id;
@@ -53,6 +54,8 @@ class GenesisDevice {
   /// legitímny stav domácnosti, nie chýbajúci údaj.
   final String? areaId;
   final String? areaName;
+  /// Durable grouping identity; commands still use the endpoint `id`.
+  final String? physicalDeviceId;
 
   factory GenesisDevice.fromJson(Map<String, dynamic> json) => GenesisDevice(
         id: json['device_id'] as String,
@@ -65,9 +68,46 @@ class GenesisDevice {
         writable: json['writable'] as bool? ?? false,
         areaId: json['area_id'] as String?,
         areaName: json['area_name'] as String?,
+        physicalDeviceId: json['physical_device_id'] as String?,
       );
 
   bool get isStale => availability != 'online' || power == null;
+}
+
+class GenesisMergeProposal {
+  const GenesisMergeProposal({required this.first, required this.second, required this.evidence, required this.consequence});
+
+  final GenesisIdentityEndpoint first;
+  final GenesisIdentityEndpoint second;
+  final String evidence;
+  final String consequence;
+
+  factory GenesisMergeProposal.fromJson(Map<String, dynamic> json) => GenesisMergeProposal(
+    first: GenesisIdentityEndpoint.fromJson(json['first'] as Map<String, dynamic>),
+    second: GenesisIdentityEndpoint.fromJson(json['second'] as Map<String, dynamic>),
+    evidence: json['evidence'] as String,
+    consequence: json['consequence'] as String,
+  );
+}
+
+class GenesisIdentityEndpoint {
+  const GenesisIdentityEndpoint({required this.endpointId, required this.physicalId, required this.name, this.areaId, required this.availability, this.power});
+
+  final String endpointId;
+  final String physicalId;
+  final String name;
+  final String? areaId;
+  final String availability;
+  final bool? power;
+
+  factory GenesisIdentityEndpoint.fromJson(Map<String, dynamic> json) => GenesisIdentityEndpoint(
+    endpointId: json['endpoint_id'] as String,
+    physicalId: json['physical_id'] as String,
+    name: json['name'] as String,
+    areaId: json['area_id'] as String?,
+    availability: json['availability'] as String,
+    power: json['power'] as bool?,
+  );
 }
 
 /// Miestnosť domácnosti tak, ako ju pozná Home Assistant.
@@ -825,6 +865,23 @@ class GenesisApi {
       GenesisInventory.fromJson(
         await _getJson('v1/inventory', readToken, 'inventory'),
       );
+
+  Future<List<GenesisMergeProposal>> deviceIdentityProposals(String ownerToken) async {
+    final response = await _client.get(_path('v1/device-identity/proposals'),
+      headers: {'Authorization': 'Bearer $ownerToken'}).timeout(const Duration(seconds: 5));
+    _refuseIfUnauthorized(response, 'device identity');
+    if (response.statusCode != 200) throw StateError('Genesis device identity HTTP ${response.statusCode}');
+    return _asList(response).map((item) => GenesisMergeProposal.fromJson(item as Map<String, dynamic>)).toList();
+  }
+
+  Future<void> mergeDeviceIdentity({required String ownerToken, required String keepEndpointId, required String joinEndpointId}) async {
+    final response = await _client.post(_path('v1/device-identity/merge'),
+      headers: {'Authorization': 'Bearer $ownerToken', 'Content-Type': 'application/json'},
+      body: jsonEncode({'keep_endpoint_id': keepEndpointId, 'join_endpoint_id': joinEndpointId}),
+    ).timeout(const Duration(seconds: 8));
+    _refuseIfUnauthorized(response, 'device identity merge');
+    if (response.statusCode != 200) throw StateError('Genesis device identity merge HTTP ${response.statusCode}');
+  }
 
   /// Detail jedného povelu z ledgeru. Toto je čítanie, nie zopakovanie povelu —
   /// pri neistom výsledku je to jediná bezpečná akcia.

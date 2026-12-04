@@ -1,5 +1,10 @@
 # Genesis panel
 
+Vlastníkovi sa pri dvoch endpointoch toho istého HA device registry zariadenia
+zobrazí návrh zlúčenia. Potvrdzovací dialóg ukáže obidve cesty, ich dostupnosť
+a následok: zachovajú sa endpointy aj existujúce pravidlá. Panel zlúčenie
+nevykoná automaticky a ostatné roly návrh nevidia.
+
 Jeden Flutter/Dart projekt pre iPadOS a web. Panel má responzívnu navigáciu domácnosť/miestnosť, kontrolu `GET /health`, inventár z `GET /v1/inventory` a pilotný povel cez `POST /v1/commands`.
 
 ## Miestnosti sú skutočné

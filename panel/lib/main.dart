@@ -83,6 +83,9 @@ class _GenesisHomeState extends State<GenesisHome> {
   AreaScope _scope = AreaScope.whole;
   String? _areaId;
   String? _inventoryError;
+  List<GenesisMergeProposal> _mergeProposals = [];
+  String? _mergeError;
+  bool _mergingIdentity = false;
   GenesisCommand? _lastCommand;
   String? _commandMessage;
   String? _pendingDeviceId;
@@ -158,6 +161,8 @@ class _GenesisHomeState extends State<GenesisHome> {
     setState(() {
       _principal = null;
       _inventory = null;
+      _mergeProposals = [];
+      _mergeError = null;
       _diagnostics = null;
       _credentials = [];
       _commands = [];
@@ -224,8 +229,11 @@ class _GenesisHomeState extends State<GenesisHome> {
         });
       }
       if (principal.role == 'owner') {
+        await _refreshMergeProposals(api);
         await _refreshCredentials();
         await _refreshBackups();
+      } else if (mounted) {
+        setState(() { _mergeProposals = []; _mergeError = null; });
       }
     } on GenesisUnauthorized {
       await _accessWasRefused();
@@ -240,6 +248,61 @@ class _GenesisHomeState extends State<GenesisHome> {
       }
     }
     await _refreshOverview();
+  }
+
+  Future<void> _refreshMergeProposals(GenesisApi api) async {
+    try {
+      final proposals = await api.deviceIdentityProposals(_accessToken.text);
+      if (mounted) setState(() { _mergeProposals = proposals; _mergeError = null; });
+    } on GenesisUnauthorized {
+      await _accessWasRefused();
+    } catch (_) {
+      if (mounted) setState(() { _mergeProposals = []; _mergeError = 'Návrhy zlúčenia sa nepodarilo načítať.'; });
+    }
+  }
+
+  Future<void> _confirmMerge(GenesisMergeProposal proposal) async {
+    String detail(GenesisIdentityEndpoint endpoint) {
+      final power = endpoint.power == null
+          ? 'neznámy'
+          : endpoint.power! ? 'zapnuté' : 'vypnuté';
+      return '${endpoint.name} (${endpoint.endpointId})\n'
+          'Miestnosť: ${endpoint.areaId ?? "bez miestnosti"}; '
+          'dostupnosť: ${endpoint.availability}; stav: $power';
+    }
+    final approved = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Spojiť dve cesty k zariadeniu?'),
+        content: Text('${detail(proposal.first)}\n\n'
+          '${detail(proposal.second)}\n\n'
+          'Home Assistant ich priraďuje k tomu istému zariadeniu. '
+          'Obe cesty a existujúce pravidlá zostanú zachované. Nič sa nezmaže. '
+          'Ako hlavná cesta zostane ${proposal.first.endpointId}.'),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('Zrušiť')),
+          FilledButton(onPressed: () => Navigator.pop(context, true), child: const Text('Spojiť')),
+        ],
+      ),
+    );
+    if (approved != true || !mounted || _mergingIdentity) return;
+    final base = _baseUrl();
+    if (base == null) return;
+    setState(() { _mergingIdentity = true; _mergeError = null; });
+    try {
+      await GenesisApi(baseUrl: base, client: _client).mergeDeviceIdentity(
+        ownerToken: _accessToken.text,
+        keepEndpointId: proposal.first.endpointId,
+        joinEndpointId: proposal.second.endpointId,
+      );
+      await _refreshDevices();
+    } on GenesisUnauthorized {
+      await _accessWasRefused();
+    } catch (_) {
+      if (mounted) setState(() => _mergeError = 'Zlúčenie sa nepodarilo. Načítaj návrhy znova.');
+    } finally {
+      if (mounted) setState(() => _mergingIdentity = false);
+    }
   }
 
   /// Vybraná miestnosť mohla medzitým zaniknúť — niekto ju v Home Assistante
@@ -478,10 +541,10 @@ class _GenesisHomeState extends State<GenesisHome> {
   /// Kým tam je, prepínač sa neponúka. Slepé zopakovanie je presne to, čo sa pri
   /// neznámom výsledku nesmie stať: nikto nevie, či prvý povel prešiel, takže
   /// druhý môže zariadenie prepnúť naopak.
-  GenesisCommand? _uncertainCommandFor(String deviceId) {
+  GenesisCommand? _uncertainCommandFor(GenesisDevice device) {
     final last = _lastCommand;
     for (final command in [if (last != null) last, ..._commands]) {
-      if (command.deviceId == deviceId) {
+      if (command.deviceId == device.id || command.deviceId == device.physicalDeviceId) {
         return command.isUncertain ? command : null;
       }
     }
@@ -494,7 +557,8 @@ class _GenesisHomeState extends State<GenesisHome> {
       setState(() => _commandMessage = 'Táto rola nemôže ovládať zariadenie.');
       return;
     }
-    final uncertain = _uncertainCommandFor(device.id);
+    final targetId = device.physicalDeviceId ?? device.id;
+    final uncertain = _uncertainCommandFor(device);
     if (uncertain != null) {
       setState(() => _commandMessage =
           'Posledný povel na toto zariadenie skončil neisto (referencia ${uncertain.correlationId}). '
@@ -502,7 +566,7 @@ class _GenesisHomeState extends State<GenesisHome> {
       return;
     }
     setState(() {
-      _pendingDeviceId = device.id;
+      _pendingDeviceId = targetId;
       _commandMessage = null;
       _lastCommand = null;
     });
@@ -511,7 +575,7 @@ class _GenesisHomeState extends State<GenesisHome> {
       final result = await api.setPower(
         writeToken: _accessToken.text,
         householdId: _principal!.householdId,
-        deviceId: device.id,
+        deviceId: targetId,
         value: !device.power!,
       );
       if (mounted) {
@@ -692,6 +756,31 @@ class _GenesisHomeState extends State<GenesisHome> {
           style: theme.textTheme.bodyMedium,
         ),
         const SizedBox(height: 14),
+        if (_principal?.role == 'owner' && _mergeProposals.isNotEmpty) ...[
+          for (final proposal in _mergeProposals) ...[
+            ElysiumCard(
+              accent: ElysiumColors.caution,
+              child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                Text('Možná duplicita: ${proposal.first.name} a ${proposal.second.name}',
+                  style: theme.textTheme.titleMedium),
+                const SizedBox(height: 8),
+                Text('Rovnaké zariadenie v registri Home Assistanta. '
+                  'Zostanú obe cesty aj všetky existujúce pravidlá.',
+                  style: theme.textTheme.bodyMedium),
+                const SizedBox(height: 8),
+                Text('${proposal.first.endpointId}: ${proposal.first.availability}; '
+                  '${proposal.second.endpointId}: ${proposal.second.availability}',
+                  style: theme.textTheme.bodyMedium),
+                TextButton(onPressed: _mergingIdentity ? null : () => _confirmMerge(proposal),
+                  child: const Text('Pozrieť a potvrdiť zlúčenie')),
+              ]),
+            ),
+            const SizedBox(height: 12),
+          ],
+        ],
+        if (_mergeError != null && _principal?.role == 'owner')
+          ElysiumCard(accent: ElysiumColors.caution,
+            child: Text(_mergeError!, style: theme.textTheme.bodyMedium)),
         if (_inventoryError != null)
           ElysiumCard(
             accent: ElysiumColors.caution,
@@ -2275,7 +2364,7 @@ class _GenesisHomeState extends State<GenesisHome> {
     final colors = ElysiumColors.of(context);
     final stale = device.isStale;
     final on = device.power == true;
-    final uncertain = _uncertainCommandFor(device.id);
+    final uncertain = _uncertainCommandFor(device);
     final state = stale
         ? 'Stav zastaraný alebo neznámy'
         : on
