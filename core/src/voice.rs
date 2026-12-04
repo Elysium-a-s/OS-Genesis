@@ -201,6 +201,11 @@ pub struct Spoken {
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "snake_case", tag = "outcome")]
 pub enum Outcome {
+    MemoryAnswer {
+        key: &'static str,
+        value: Option<String>,
+        explanation: Explanation,
+    },
     Forgotten {
         explanation: Explanation,
     },
@@ -312,6 +317,13 @@ pub fn is_room_reference(transcript: &str) -> bool {
 pub fn is_forget_request(transcript: &str) -> bool {
     matches!(normalize(transcript).as_slice(), [first, second]
         if (first == "zabudni" && second == "toto") || (first == "forget" && second == "this"))
+}
+
+pub fn memory_query_key(transcript: &str) -> Option<&'static str> {
+    match normalize(transcript).as_slice() {
+        [a, b, c] if a == "ako" && b == "volas" && c == "obyvacku" => Some("living_room_name"),
+        _ => None,
+    }
 }
 
 pub fn unclear_session(reason: &'static str) -> Resolution {
