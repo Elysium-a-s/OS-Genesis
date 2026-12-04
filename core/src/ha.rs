@@ -156,6 +156,11 @@ pub struct RegistrySnapshot {
     /// Genesis `device_id` → `area_id`. Chýbajúci záznam znamená bez
     /// miestnosti, čo je legitímny stav domácnosti, nie chyba.
     pub area_of_device: BTreeMap<String, String>,
+    /// Stable HA entity key when supplied by the registry. Entity renames must
+    /// not create a new physical identity.
+    pub source_key_of_device: BTreeMap<String, String>,
+    /// HA device registry reference, used only as evidence for a merge proposal.
+    pub hardware_ref_of_device: BTreeMap<String, String>,
     /// Registre sa nepodarilo prečítať celé. Stáva sa to, keď token nepatrí
     /// administrátorovi: `config/*_registry/list` vtedy skončí neúspechom.
     /// Inventár a povely fungujú ďalej, len bez miestností — a panel to má
@@ -715,12 +720,29 @@ fn map_registry(answers: &[Option<Value>; 4], partial: bool) -> RegistrySnapshot
 
     let known: BTreeSet<&str> = areas.iter().map(|area| area.area_id.as_str()).collect();
     let mut area_of_device = BTreeMap::new();
+    let mut source_key_of_device = BTreeMap::new();
+    let mut hardware_ref_of_device = BTreeMap::new();
     for row in rows(3) {
         let Some(entity_id) = row.get("entity_id").and_then(Value::as_str) else {
             continue;
         };
         if !supported_entity(entity_id) {
             continue;
+        }
+        let endpoint_id = format!("ha:{entity_id}");
+        if let (Some(platform), Some(unique_id)) = (
+            row.get("platform").and_then(Value::as_str),
+            row.get("unique_id").and_then(Value::as_str),
+        ) {
+            if !platform.is_empty() && !unique_id.is_empty() {
+                source_key_of_device
+                    .insert(endpoint_id.clone(), format!("ha:{platform}:{unique_id}"));
+            }
+        }
+        if let Some(hardware_ref) = row.get("device_id").and_then(Value::as_str) {
+            if !hardware_ref.is_empty() {
+                hardware_ref_of_device.insert(endpoint_id.clone(), format!("ha:{hardware_ref}"));
+            }
         }
         let direct = row.get("area_id").and_then(Value::as_str);
         let inherited = row
@@ -745,6 +767,8 @@ fn map_registry(answers: &[Option<Value>; 4], partial: bool) -> RegistrySnapshot
         location_name,
         areas,
         area_of_device,
+        source_key_of_device,
+        hardware_ref_of_device,
         partial,
     }
 }

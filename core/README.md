@@ -1,5 +1,22 @@
 # Genesis core
 
+## Fyzická identita zariadení
+
+`GET /v1/inventory` a `GET /v1/devices` vracajú popri doterajšom `device_id` aj
+`physical_device_id`. Fyzické ID je trvalé v SQLite a je oddelené od endpointu
+Home Assistanta. Ak HA dodá `platform` a `unique_id` v entity registri, zmena
+`entity_id` znovu použije pôvodné fyzické ID. Keď tieto údaje chýbajú, Genesis
+nesľubuje stabilitu cez premenovanie.
+
+Vlastník vidí návrhy cez `GET /v1/device-identity/proposals`. Návrh vznikne
+iba pri dvoch živých endpointoch s rovnakým HA device registry ID a rozdielnym
+fyzickým ID. Názov zariadenia sám nie je dôkaz duplicity. Panel ukáže oba
+endpointy a ich stav pred potvrdením. `POST /v1/device-identity/merge` prijíma
+`keep_endpoint_id` a `join_endpoint_id`; server znovu overí aktuálny návrh.
+Zlúčenie mení iba fyzické zoskupenie v databáze. Endpointy, pravidlá, granty
+a fyzický stav zostanú nedotknuté. Doterajšie pravidlá stále odkazujú na
+endpoint `device_id`; ich prechod na fyzické ID je ďalší kompatibilný krok.
+
 Minimálna Rust služba pre Linux. Poskytuje `GET /health` a tokenom chránené `GET /v1/devices`. Interný SQLite execution ledger eviduje prijatie povelu a pravdivé stavové prechody. Pilotné príkazy pre svetlo/zásuvku používajú samostatný write token, serverom určeného aktéra a execution ledger. Pilotné roly owner/member/guest sa vynucujú na API. Hlasový povel prechádza tou istou autorizáciou a tým istým ledgerom ako panel; Genesis pri tom neprijíma zvuk. Prístup sa vydáva párovaním s jednorazovým kódom a dá sa odobrať; tajomstvá sú v databáze iba ako odtlačok. Health odpoveď nepotvrdzuje pripojenie k Home Assistantu ani stav zariadení.
 
 ## Lokálne spustenie

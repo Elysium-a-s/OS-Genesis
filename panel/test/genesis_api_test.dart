@@ -12,6 +12,37 @@ http.Response _ok(String body, [int status = 200]) =>
     http.Response.bytes(utf8.encode(body), status);
 
 void main() {
+  test('owner sees identity evidence and merge sends endpoint IDs only', () async {
+    final calls = <http.Request>[];
+    final client = MockClient((request) async {
+      calls.add(request);
+      if (request.method == 'GET') {
+        return _ok(jsonEncode([{
+          'first': {'endpoint_id': 'ha:light.a', 'physical_id': 'physical:one',
+            'name': 'Lamp', 'area_id': 'ha:living', 'availability': 'online', 'power': true},
+          'second': {'endpoint_id': 'ha:switch.b', 'physical_id': 'physical:two',
+            'name': 'Plug', 'area_id': 'ha:living', 'availability': 'offline', 'power': null},
+          'evidence': 'same_home_assistant_device_registry_id',
+          'consequence': 'Both endpoints keep their IDs and rules',
+        }]));
+      }
+      return _ok('{"merged":true,"endpoints_preserved":true}');
+    });
+    final api = GenesisApi(baseUrl: Uri.parse('http://green.local/'), client: client);
+    final proposals = await api.deviceIdentityProposals('owner-token');
+    expect(proposals.single.first.name, 'Lamp');
+    expect(proposals.single.second.availability, 'offline');
+    await api.mergeDeviceIdentity(ownerToken: 'owner-token',
+      keepEndpointId: proposals.single.first.endpointId,
+      joinEndpointId: proposals.single.second.endpointId);
+    expect(calls.map((call) => call.url.path),
+      ['/v1/device-identity/proposals', '/v1/device-identity/merge']);
+    expect(jsonDecode(calls.last.body), {
+      'keep_endpoint_id': 'ha:light.a', 'join_endpoint_id': 'ha:switch.b',
+    });
+    expect(calls.last.headers['authorization'], 'Bearer owner-token');
+  });
+
   test('availability distinguishes current and unknown HA state', () {
     final now = DateTime.utc(2026, 9, 29, 12);
     final current = GenesisDevice(

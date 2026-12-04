@@ -83,6 +83,9 @@ class _GenesisHomeState extends State<GenesisHome> {
   AreaScope _scope = AreaScope.whole;
   String? _areaId;
   String? _inventoryError;
+  List<GenesisMergeProposal> _mergeProposals = [];
+  String? _mergeError;
+  bool _mergingIdentity = false;
   GenesisCommand? _lastCommand;
   String? _commandMessage;
   String? _pendingDeviceId;
@@ -158,6 +161,8 @@ class _GenesisHomeState extends State<GenesisHome> {
     setState(() {
       _principal = null;
       _inventory = null;
+      _mergeProposals = [];
+      _mergeError = null;
       _diagnostics = null;
       _credentials = [];
       _commands = [];
@@ -224,8 +229,11 @@ class _GenesisHomeState extends State<GenesisHome> {
         });
       }
       if (principal.role == 'owner') {
+        await _refreshMergeProposals(api);
         await _refreshCredentials();
         await _refreshBackups();
+      } else if (mounted) {
+        setState(() { _mergeProposals = []; _mergeError = null; });
       }
     } on GenesisUnauthorized {
       await _accessWasRefused();
@@ -240,6 +248,53 @@ class _GenesisHomeState extends State<GenesisHome> {
       }
     }
     await _refreshOverview();
+  }
+
+  Future<void> _refreshMergeProposals(GenesisApi api) async {
+    try {
+      final proposals = await api.deviceIdentityProposals(_accessToken.text);
+      if (mounted) setState(() { _mergeProposals = proposals; _mergeError = null; });
+    } on GenesisUnauthorized {
+      await _accessWasRefused();
+    } catch (_) {
+      if (mounted) setState(() { _mergeProposals = []; _mergeError = 'Návrhy zlúčenia sa nepodarilo načítať.'; });
+    }
+  }
+
+  Future<void> _confirmMerge(GenesisMergeProposal proposal) async {
+    final approved = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Spojiť dve cesty k zariadeniu?'),
+        content: Text('${proposal.first.name} (${proposal.first.endpointId})\n'
+          '${proposal.second.name} (${proposal.second.endpointId})\n\n'
+          'Home Assistant ich priraďuje k tomu istému zariadeniu. '
+          'Rozdiely v stave: ${proposal.first.availability} / ${proposal.second.availability}. '
+          'Obe cesty a existujúce pravidlá zostanú zachované. Nič sa nezmaže.'),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('Zrušiť')),
+          FilledButton(onPressed: () => Navigator.pop(context, true), child: const Text('Spojiť')),
+        ],
+      ),
+    );
+    if (approved != true || !mounted || _mergingIdentity) return;
+    final base = _baseUrl();
+    if (base == null) return;
+    setState(() { _mergingIdentity = true; _mergeError = null; });
+    try {
+      await GenesisApi(baseUrl: base, client: _client).mergeDeviceIdentity(
+        ownerToken: _accessToken.text,
+        keepEndpointId: proposal.first.endpointId,
+        joinEndpointId: proposal.second.endpointId,
+      );
+      await _refreshDevices();
+    } on GenesisUnauthorized {
+      await _accessWasRefused();
+    } catch (_) {
+      if (mounted) setState(() => _mergeError = 'Zlúčenie sa nepodarilo. Načítaj návrhy znova.');
+    } finally {
+      if (mounted) setState(() => _mergingIdentity = false);
+    }
   }
 
   /// Vybraná miestnosť mohla medzitým zaniknúť — niekto ju v Home Assistante
@@ -692,6 +747,31 @@ class _GenesisHomeState extends State<GenesisHome> {
           style: theme.textTheme.bodyMedium,
         ),
         const SizedBox(height: 14),
+        if (_principal?.role == 'owner' && _mergeProposals.isNotEmpty) ...[
+          for (final proposal in _mergeProposals) ...[
+            ElysiumCard(
+              accent: ElysiumColors.caution,
+              child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                Text('Možná duplicita: ${proposal.first.name} a ${proposal.second.name}',
+                  style: theme.textTheme.titleMedium),
+                const SizedBox(height: 8),
+                Text('Rovnaké zariadenie v registri Home Assistanta. '
+                  'Zostanú obe cesty aj všetky existujúce pravidlá.',
+                  style: theme.textTheme.bodyMedium),
+                const SizedBox(height: 8),
+                Text('${proposal.first.endpointId}: ${proposal.first.availability}; '
+                  '${proposal.second.endpointId}: ${proposal.second.availability}',
+                  style: theme.textTheme.bodyMedium),
+                TextButton(onPressed: _mergingIdentity ? null : () => _confirmMerge(proposal),
+                  child: const Text('Pozrieť a potvrdiť zlúčenie')),
+              ]),
+            ),
+            const SizedBox(height: 12),
+          ],
+        ],
+        if (_mergeError != null && _principal?.role == 'owner')
+          ElysiumCard(accent: ElysiumColors.caution,
+            child: Text(_mergeError!, style: theme.textTheme.bodyMedium)),
         if (_inventoryError != null)
           ElysiumCard(
             accent: ElysiumColors.caution,
