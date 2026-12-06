@@ -91,9 +91,37 @@ Výskyt sám **nie je vykonanie plánu ani povelu**. Beh vznikne iba pre výskyt
 
 ## Ručné vykonanie plánu (ELYSIUM-466)
 
-`POST /v1/plans/run` prijíma `run_id` a v1 `plan` pre manuálny trigger. Skontroluje autentifikovaného volajúceho, domácnosť, živý HA inventár, typ `power`, podmienky a poradie závislostí. Nepodporované potvrdenie, citlivé zariadenie a `notify` odmietne pred prvým povelom. Pred odoslaním založí trvalý beh a rezervuje každý krok. Pokračuje len po `device_confirmed`; `provider_confirmed` alebo neistý výsledok zastaví beh ako `unknown`. Rovnaké `run_id` nič druhýkrát neodošle. `GET /v1/plans/runs/{run_id}` vráti výsledok. Po reštarte sa prerušený beh zmení na `unknown` a otvorí incident `interrupted`.
+`POST /v1/plans/run` prijíma `run_id` a v1 `plan` pre manuálny trigger. Skontroluje autentifikovaného volajúceho, domácnosť, živý HA inventár, typ `power`, podmienky a poradie závislostí. Citlivé zariadenie a krok s `requires_confirmation` pustí len s potvrdením z náhľadu (ELYSIUM-458). `notify` odmietne pred prvým povelom. Pred odoslaním založí trvalý beh a rezervuje každý krok. Pokračuje len po `device_confirmed`; `provider_confirmed` alebo neistý výsledok zastaví beh ako `unknown`. Rovnaké `run_id` nič druhýkrát neodošle. `GET /v1/plans/runs/{run_id}` vráti výsledok. Po reštarte sa prerušený beh zmení na `unknown` a otvorí incident `interrupted`.
 
 Toto API zatiaľ nie je overené na pilotnom zariadení.
+
+## Náhľad scény pred spustením a potvrdenie citlivých krokov (ELYSIUM-458)
+
+`POST /v1/plans/preview` prijme `{"plan": …}` s manuálnym v1 plánom. Volať ho môže člen alebo vlastník, ktorý smie ovládať zariadenia, a **nič neodošle**. Vráti:
+
+- **`verdict`**: `ready`, `needs_confirmation` alebo `blocked`. Pri `blocked` pribudne `reason` s kódom validácie, napríklad `role`, `capability`, `conditions_not_met` alebo `actor`.
+- **`order`**: poradie krokov podľa závislostí.
+- **`steps`**: pre každý krok:
+  - `current` a `target`, teda aktuálny a cieľový stav;
+  - `effect`: `change`, `no_change` (zariadenie už v cieľovom stave je) alebo `unknown_state`;
+  - `required_role` a `allowed` podľa roly volajúceho;
+  - `sensitive` a `needs_confirmation`.
+- **`warnings`**:
+  - `same_device_twice`: dva kroky na tom istom fyzickom zariadení; pri opačných hodnotách vyhrá neskorší krok;
+  - `timed_access_active`: zariadenie drží časový prístup z Elysium Behavior;
+  - `open_incident`;
+  - `later_rule`: schválené časové pravidlo ho do 24 h nastaví opačne.
+- **`summary`**: očakávaný výsledok jednou vetou.
+- **`plan_digest`**: SHA-256 presného dokumentu plánu.
+
+Plán, ktorý siaha na citlivé zariadenie (`sensitive_devices`) alebo má krok s `requires_confirmation: true`, dostane v náhľade `confirmation`: `confirmation_id` a `expires_at`. Potvrdenie platí 2 minúty, len raz, len pre toho istého volajúceho a len pre ten istý dokument plánu.
+
+`POST /v1/plans/run` s takým plánom potom vyžaduje `"confirmation_id"`:
+- bez neho vráti `422`;
+- s exspirovaným, použitým, cudzím alebo k upravenému plánu vráti `409`;
+- ostatné kontroly sú rovnaké ako pri bežnom behu.
+
+Plány z triggerov citlivé kroky nepripúšťajú, pretože pri nich nie je nikto, kto by potvrdil. Beh ďalej zastaví závislé kroky pri prvom nepotvrdenom kroku a výsledok berie z ledgera: odoslanie ani `provider_confirmed` nie je fyzické potvrdenie.
 
 ## Opakovanie, kompenzácia a spúšťanie z triggerov (ELYSIUM-503)
 

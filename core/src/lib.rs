@@ -12,6 +12,7 @@ pub mod identity;
 pub mod ledger;
 pub mod physical_identity;
 pub mod plan_exec;
+pub mod plan_preview;
 pub mod plan_run;
 pub mod privacy;
 pub mod proactive;

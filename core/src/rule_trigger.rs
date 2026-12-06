@@ -182,6 +182,11 @@ pub fn register(ledger: &Ledger, rule: &RuleTrigger) -> Result<(), LedgerError> 
     Ok(())
 }
 
+/// The active trigger revision of every rule of the household.
+pub fn active_rules(ledger: &Ledger, household_id: &str) -> Result<Vec<RuleTrigger>, LedgerError> {
+    active(ledger, household_id)
+}
+
 fn active(ledger: &Ledger, household_id: &str) -> Result<Vec<RuleTrigger>, LedgerError> {
     let mut statement = ledger.connection().prepare(
         "SELECT plan_id, revision, trigger_json FROM rule_triggers WHERE household_id = ?1",

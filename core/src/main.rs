@@ -27,7 +27,7 @@ use genesis_core::{
     ha_command::{self, ExecutionError},
     identity::{self, Role},
     ledger::{Actor, ActorType, CommandRequest, Ledger, LedgerError, Snapshot, Status},
-    physical_identity, plan_exec, plan_run, privacy, proactive,
+    physical_identity, plan_exec, plan_preview, plan_run, privacy, proactive,
     rule_plan::{self, FailurePolicy, Plan, Rejection},
     rule_portability::{self, PortableRule},
     rule_simulation,
@@ -243,6 +243,15 @@ struct NewCommand {
 struct NewPlanRun {
     run_id: String,
     plan: Plan,
+    /// From `POST /v1/plans/preview`, for a plan with a sensitive step.
+    #[serde(default)]
+    confirmation_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PlanPreviewInput {
+    plan: Plan,
 }
 
 fn app(state: AppState) -> Router {
@@ -275,6 +284,7 @@ fn app(state: AppState) -> Router {
             axum::routing::post(preview_import),
         )
         .route("/v1/plans/simulate", axum::routing::post(simulate_rules))
+        .route("/v1/plans/preview", axum::routing::post(preview_plan))
         .route("/v1/plans/run", axum::routing::post(run_manual_plan))
         .route("/v1/plans/runs/{run_id}", get(get_plan_run))
         .route("/v1/plans/approve", axum::routing::post(approve_plan))
@@ -843,7 +853,20 @@ async fn run_manual_plan(
     let validation_devices =
         physical_identity::with_physical_aliases(&ledger, &state.household_id, &devices)
             .map_err(map_ledger_error)?;
-    let order = rule_plan::validate(
+    // A sensitive device or a step marked `requires_confirmation` runs only
+    // with a confirmation from the preview of this exact plan (ELYSIUM-458).
+    let needs_confirmation = touches_sensitive(&state, &input.plan, &validation_devices)
+        || input
+            .plan
+            .steps
+            .iter()
+            .any(|step| step.requires_confirmation);
+    let validated = if needs_confirmation {
+        rule_plan::validate_confirmed
+    } else {
+        rule_plan::validate
+    };
+    let order = validated(
         &input.plan,
         &state.household_id,
         &actor,
@@ -851,13 +874,29 @@ async fn run_manual_plan(
         &validation_devices,
     )
     .map_err(map_plan_rejection)?;
-    if touches_sensitive(&state, &input.plan, &validation_devices) {
+    if needs_confirmation && input.confirmation_id.is_none() {
         return Err(StatusCode::UNPROCESSABLE_ENTITY);
     }
     let ha_config = state
         .ha_config
         .as_ref()
         .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    if needs_confirmation {
+        let digest = plan_preview::digest(&input.plan).map_err(map_ledger_error)?;
+        let confirmed = plan_preview::consume_confirmation(
+            &ledger,
+            &state.household_id,
+            &actor.actor_id,
+            input.confirmation_id.as_deref().unwrap_or_default(),
+            &digest,
+            Utc::now(),
+        )
+        .map_err(map_ledger_error)?;
+        // Expired, used, someone else's or for another version of the plan.
+        if !confirmed {
+            return Err(StatusCode::CONFLICT);
+        }
+    }
     let (_, created) =
         plan_run::start(&ledger, &input.run_id, &input.plan).map_err(map_ledger_error)?;
     if !created {
@@ -880,18 +919,97 @@ async fn run_manual_plan(
     .map_err(map_ledger_error)
 }
 
-/// A plan never touches a device configured as sensitive, whether a person
-/// runs it or a trigger does.
+/// A trigger never runs a plan with a sensitive device; a person runs one
+/// only with a confirmation from the preview.
 fn touches_sensitive(state: &AppState, plan: &Plan, devices: &[ha::Device]) -> bool {
-    plan.steps.iter().any(|step| {
-        state.sensitive_devices.contains(&step.device_id)
-            || devices.iter().any(|device| {
-                device.device_id == step.device_id
-                    && state
-                        .sensitive_devices
-                        .contains(&format!("ha:{}", device.provider_device_ref))
-            })
-    })
+    plan.steps
+        .iter()
+        .any(|step| step_sensitive(state, step, devices))
+}
+
+fn step_sensitive(state: &AppState, step: &rule_plan::Step, devices: &[ha::Device]) -> bool {
+    state.sensitive_devices.contains(&step.device_id)
+        || devices.iter().any(|device| {
+            device.device_id == step.device_id
+                && state
+                    .sensitive_devices
+                    .contains(&format!("ha:{}", device.provider_device_ref))
+        })
+}
+
+/// What a manual plan would do, before anything is sent (ELYSIUM-458): steps
+/// in run order with current and target state, permissions, warnings and the
+/// expected outcome. A plan that needs confirmation gets a one-time
+/// confirmation for this caller and this exact plan.
+async fn preview_plan(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(input): Json<PlanPreviewInput>,
+) -> Result<Json<plan_preview::Preview>, StatusCode> {
+    let caller = principal(&headers, &state).await?;
+    if !caller.can_control_devices || input.plan.household_id != state.household_id {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let actor = Actor {
+        actor_type: ActorType::User,
+        actor_id: caller.actor_id.clone(),
+    };
+    let devices = state.inventory.devices().await;
+    let rooms = state.ha_registry.snapshot().await;
+    let ledger = state.ledger.lock().await;
+    physical_identity::observe(&ledger, &state.household_id, &devices, &rooms)
+        .map_err(map_ledger_error)?;
+    let validation_devices =
+        physical_identity::with_physical_aliases(&ledger, &state.household_id, &devices)
+            .map_err(map_ledger_error)?;
+    let validation = rule_plan::validate_confirmed(
+        &input.plan,
+        &state.household_id,
+        &actor,
+        caller.role,
+        &validation_devices,
+    );
+    let now = Utc::now();
+    let mut contexts = Vec::with_capacity(input.plan.steps.len());
+    for step in &input.plan.steps {
+        let device =
+            physical_identity::resolve(&ledger, &state.household_id, &step.device_id, &devices)
+                .map_err(map_ledger_error)?;
+        let mut ids = vec![step.device_id.clone()];
+        if let Some(device) = device.as_ref().filter(|d| d.device_id != step.device_id) {
+            ids.push(device.device_id.clone());
+        }
+        contexts.push(plan_preview::StepContext {
+            sensitive: step_sensitive(&state, step, &validation_devices),
+            open_grant: plan_preview::open_grant(&ledger, &state.household_id, &ids)
+                .map_err(map_ledger_error)?,
+            open_incidents: plan_preview::open_incidents(&ledger, &state.household_id, &ids)
+                .map_err(map_ledger_error)?,
+            later_rules: match step.value.as_bool() {
+                Some(value) => {
+                    plan_preview::later_rules(&ledger, &state.household_id, &ids, value, now)
+                        .map_err(map_ledger_error)?
+                }
+                None => Vec::new(),
+            },
+            device,
+        });
+    }
+    let mut preview = plan_preview::build(&input.plan, caller.role, validation, &contexts)
+        .map_err(map_ledger_error)?;
+    if preview.verdict == "needs_confirmation" {
+        preview.confirmation = Some(
+            plan_preview::issue_confirmation(
+                &ledger,
+                &state.household_id,
+                &caller.actor_id,
+                &preview.plan_digest,
+                now,
+            )
+            .map_err(map_ledger_error)?,
+        );
+    }
+    Ok(Json(preview))
 }
 
 /// Pause before sending a command again that provably never left Genesis.
@@ -2893,19 +3011,6 @@ fn fire_time(fire: &rule_trigger::Fire) -> Option<DateTime<Utc>> {
         .map(|time| time.with_timezone(&Utc))
 }
 
-fn rejection_code(rejection: Rejection) -> &'static str {
-    match rejection {
-        Rejection::Contract => "contract",
-        Rejection::ForeignHousehold => "foreign_household",
-        Rejection::Actor => "actor",
-        Rejection::Role => "role",
-        Rejection::Confirmation => "confirmation",
-        Rejection::Capability => "capability",
-        Rejection::StaleState => "conditions_not_met",
-        Rejection::Dependency => "dependency",
-    }
-}
-
 fn skip_fire(ledger: &Ledger, fire: &rule_trigger::Fire, reason: &str) -> Result<(), LedgerError> {
     tracing::info!(plan_id = %fire.plan_id, revision = fire.revision, reason, "rule fire not run");
     plan_run::record_fire_outcome(ledger, fire, &format!("skipped:{reason}"), None)
@@ -2954,7 +3059,7 @@ async fn run_fire(
         &validation_devices,
     ) {
         Ok(order) => order,
-        Err(rejection) => return skip_fire(&ledger, fire, rejection_code(rejection)),
+        Err(rejection) => return skip_fire(&ledger, fire, rejection.code()),
     };
     if touches_sensitive(state, &plan, &validation_devices) {
         return skip_fire(&ledger, fire, "sensitive_device");
@@ -5311,6 +5416,170 @@ mod tests {
         )
         .await;
         assert_eq!(run["state"], "unknown");
+    }
+
+    fn with_confirmation(body: &str, confirmation: &Value) -> String {
+        let mut body: Value = serde_json::from_str(body).unwrap();
+        body["confirmation_id"] = confirmation.clone();
+        body.to_string()
+    }
+
+    fn preview_of(body: &str) -> String {
+        let body: Value = serde_json::from_str(body).unwrap();
+        serde_json::json!({"plan": body["plan"]}).to_string()
+    }
+
+    #[tokio::test]
+    async fn a_scene_is_previewed_and_a_sensitive_step_runs_only_once_confirmed() {
+        let (mut state, fake) = plan_state(&[("light.living", true), ("light.other", true)]).await;
+        state.sensitive_devices = Arc::new(vec!["ha:light.other".into()]);
+        let owner = "o".repeat(32);
+        let run = two_step_plan("run:sensitive", "stop");
+        let (status, preview) = call(
+            state.clone(),
+            "POST",
+            "/v1/plans/preview",
+            Some(&owner),
+            Some(preview_of(&run)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(preview["verdict"], "needs_confirmation");
+        assert_eq!(
+            preview["order"],
+            serde_json::json!(["step:first", "step:second"])
+        );
+        assert_eq!(preview["steps"][0]["current"], true);
+        assert_eq!(preview["steps"][0]["target"], false);
+        assert_eq!(preview["steps"][0]["effect"], "change");
+        assert_eq!(preview["steps"][1]["sensitive"], true);
+        assert_eq!(preview["steps"][1]["needs_confirmation"], true);
+        let confirmation = preview["confirmation"]["confirmation_id"].clone();
+        assert!(confirmation.is_string());
+        // A preview sends nothing.
+        assert!(fake.calls.lock().unwrap().is_empty());
+        assert!(state
+            .ledger
+            .lock()
+            .await
+            .recent("pilot-home", 5)
+            .unwrap()
+            .is_empty());
+
+        let (status, _) = call(
+            state.clone(),
+            "POST",
+            "/v1/plans/run",
+            Some(&owner),
+            Some(run.clone()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        // A confirmation is for this exact plan: an edited one is refused.
+        let mut edited: Value = serde_json::from_str(&run).unwrap();
+        edited["plan"]["steps"][0]["value"] = Value::Bool(true);
+        let edited = edited.to_string();
+        assert_eq!(
+            call(
+                state.clone(),
+                "POST",
+                "/v1/plans/run",
+                Some(&owner),
+                Some(with_confirmation(&edited, &confirmation))
+            )
+            .await
+            .0,
+            StatusCode::CONFLICT
+        );
+        let (status, receipt) = call(
+            state.clone(),
+            "POST",
+            "/v1/plans/run",
+            Some(&owner),
+            Some(with_confirmation(&run, &confirmation)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(receipt["state"], "completed");
+        assert_eq!(fake.calls.lock().unwrap().len(), 2);
+        // One confirmation, one run.
+        let again = two_step_plan("run:sensitive-again", "stop");
+        assert_eq!(
+            call(
+                state.clone(),
+                "POST",
+                "/v1/plans/run",
+                Some(&owner),
+                Some(with_confirmation(&again, &confirmation))
+            )
+            .await
+            .0,
+            StatusCode::CONFLICT
+        );
+        assert_eq!(fake.calls.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_step_marked_for_confirmation_and_a_blocked_preview() {
+        let (state, fake) = plan_state(&[("light.living", true), ("light.other", true)]).await;
+        let owner = "o".repeat(32);
+        let run = two_step_plan("run:marked", "stop").replacen(
+            r#""requires_confirmation":false"#,
+            r#""requires_confirmation":true"#,
+            1,
+        );
+        assert_eq!(
+            call(
+                state.clone(),
+                "POST",
+                "/v1/plans/run",
+                Some(&owner),
+                Some(run.clone())
+            )
+            .await
+            .0,
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+        let (_, preview) = call(
+            state.clone(),
+            "POST",
+            "/v1/plans/preview",
+            Some(&owner),
+            Some(preview_of(&run)),
+        )
+        .await;
+        assert_eq!(preview["verdict"], "needs_confirmation");
+        assert_eq!(preview["steps"][0]["needs_confirmation"], true);
+        assert_eq!(preview["steps"][1]["needs_confirmation"], false);
+        let (status, receipt) = call(
+            state.clone(),
+            "POST",
+            "/v1/plans/run",
+            Some(&owner),
+            Some(with_confirmation(
+                &run,
+                &preview["confirmation"]["confirmation_id"],
+            )),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(receipt["state"], "completed");
+
+        // The member is not the plan's actor: blocked, with the reason, and no
+        // confirmation is handed out.
+        let (status, blocked) = call(
+            state,
+            "POST",
+            "/v1/plans/preview",
+            Some(&"m".repeat(32)),
+            Some(preview_of(&two_step_plan("run:other", "stop"))),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(blocked["verdict"], "blocked");
+        assert_eq!(blocked["reason"], "actor");
+        assert!(blocked["confirmation"].is_null());
+        assert_eq!(fake.calls.lock().unwrap().len(), 2);
     }
 
     fn approved_plan(at: &str, revision: u64, value: bool) -> String {
