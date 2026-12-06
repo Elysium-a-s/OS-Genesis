@@ -123,6 +123,7 @@ fn boolean_power(value: &Value, capability: &str) -> bool {
 
 /// Returns stable dependency order. Only HA boolean power is currently executable.
 /// A state that HA has not confirmed as online and known is never a condition.
+/// A manual run accepts only a manual trigger; see [`validate_approved`].
 pub fn validate(
     plan: &Plan,
     household_id: &str,
@@ -130,6 +131,51 @@ pub fn validate(
     role: Role,
     devices: &[Device],
 ) -> Result<Vec<usize>, Rejection> {
+    validate_with(plan, household_id, caller, role, devices, Mode::Manual)
+}
+
+/// An owner-approved plan may carry a time or device-state trigger
+/// (ELYSIUM-503). This is the check when a fire runs it: conditions are
+/// evaluated against the live state, exactly as for a manual run.
+pub fn validate_approved(
+    plan: &Plan,
+    household_id: &str,
+    caller: &Actor,
+    role: Role,
+    devices: &[Device],
+) -> Result<Vec<usize>, Rejection> {
+    validate_with(plan, household_id, caller, role, devices, Mode::Fire)
+}
+
+/// The check when the owner approves a triggered plan. Conditions must name
+/// existing boolean power capabilities, but their current value is irrelevant:
+/// they are evaluated when the trigger fires.
+pub fn validate_for_approval(
+    plan: &Plan,
+    household_id: &str,
+    caller: &Actor,
+    role: Role,
+    devices: &[Device],
+) -> Result<Vec<usize>, Rejection> {
+    validate_with(plan, household_id, caller, role, devices, Mode::Approval)
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Mode {
+    Manual,
+    Approval,
+    Fire,
+}
+
+fn validate_with(
+    plan: &Plan,
+    household_id: &str,
+    caller: &Actor,
+    role: Role,
+    devices: &[Device],
+    mode: Mode,
+) -> Result<Vec<usize>, Rejection> {
+    let triggered = mode != Mode::Manual;
     if plan.schema_version != "1.0"
         || plan.kind != "rule_plan"
         || !valid_id(&plan.household_id)
@@ -150,9 +196,18 @@ pub fn validate(
     {
         return Err(Rejection::Actor);
     }
-    match &plan.trigger {
-        Trigger::Manual => {}
-        Trigger::At { .. } | Trigger::DeviceState { .. } => return Err(Rejection::Contract),
+    match (&plan.trigger, triggered) {
+        (Trigger::Manual, false) => {}
+        (Trigger::At { .. }, true) => {}
+        (
+            Trigger::DeviceState {
+                capability_id,
+                value,
+                ..
+            },
+            true,
+        ) if boolean_power(value, capability_id) => {}
+        _ => return Err(Rejection::Contract),
     }
     for condition in &plan.conditions {
         let Condition::StateEquals {
@@ -164,7 +219,9 @@ pub fn validate(
             return Err(Rejection::Capability);
         }
         let item = device(devices, device_id, capability_id)?;
-        if item.availability != Availability::Online || item.power != value.as_bool() {
+        if mode != Mode::Approval
+            && (item.availability != Availability::Online || item.power != value.as_bool())
+        {
             return Err(Rejection::StaleState);
         }
     }
@@ -185,7 +242,9 @@ pub fn validate(
         if step.requires_confirmation {
             return Err(Rejection::Confirmation);
         }
-        if step.on_failure != FailurePolicy::Stop {
+        // `notify` has no delivery channel yet; `compensate` undoes earlier
+        // steps only with fresh proof (plan_exec::compensation).
+        if step.on_failure == FailurePolicy::Notify {
             return Err(Rejection::Contract);
         }
         let item = device(devices, &step.device_id, &step.capability_id)?;
@@ -310,6 +369,70 @@ mod tests {
         assert_eq!(
             validate(&plan, "home:demo", &actor(), Role::Member, &[]),
             Err(Rejection::Capability)
+        );
+    }
+
+    #[test]
+    fn a_trigger_is_accepted_only_for_an_approved_plan() {
+        let mut plan = plan();
+        plan.trigger = Trigger::At {
+            at: "2026-12-06T20:00:00Z".into(),
+        };
+        let devices = [light("device:living-light")];
+        assert_eq!(
+            validate(&plan, "home:demo", &actor(), Role::Owner, &devices),
+            Err(Rejection::Contract)
+        );
+        assert_eq!(
+            validate_approved(&plan, "home:demo", &actor(), Role::Owner, &devices),
+            Ok(vec![0])
+        );
+        plan.trigger = Trigger::Manual;
+        assert_eq!(
+            validate_approved(&plan, "home:demo", &actor(), Role::Owner, &devices),
+            Err(Rejection::Contract)
+        );
+    }
+
+    #[test]
+    fn conditions_are_evaluated_when_a_fire_runs_not_when_approved() {
+        let mut plan = plan();
+        plan.trigger = Trigger::At {
+            at: "2026-12-06T20:00:00Z".into(),
+        };
+        plan.conditions.push(Condition::StateEquals {
+            device_id: "device:living-light".into(),
+            capability_id: "power".into(),
+            value: Value::Bool(true),
+        });
+        let devices = [light("device:living-light")];
+        assert_eq!(
+            validate_for_approval(&plan, "home:demo", &actor(), Role::Owner, &devices),
+            Ok(vec![0])
+        );
+        assert_eq!(
+            validate_approved(&plan, "home:demo", &actor(), Role::Owner, &devices),
+            Err(Rejection::StaleState)
+        );
+        assert_eq!(
+            validate_for_approval(&plan, "home:demo", &actor(), Role::Owner, &[]),
+            Err(Rejection::Capability)
+        );
+    }
+
+    #[test]
+    fn compensate_is_accepted_and_notify_is_not_yet() {
+        let mut plan = plan();
+        let devices = [light("device:living-light")];
+        plan.steps[0].on_failure = FailurePolicy::Compensate;
+        assert_eq!(
+            validate(&plan, "home:demo", &actor(), Role::Member, &devices),
+            Ok(vec![0])
+        );
+        plan.steps[0].on_failure = FailurePolicy::Notify;
+        assert_eq!(
+            validate(&plan, "home:demo", &actor(), Role::Member, &devices),
+            Err(Rejection::Contract)
         );
     }
 

@@ -10,6 +10,7 @@ pub mod ha_command;
 pub mod identity;
 pub mod ledger;
 pub mod physical_identity;
+pub mod plan_exec;
 pub mod plan_run;
 pub mod privacy;
 pub mod proactive;

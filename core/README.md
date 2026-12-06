@@ -87,13 +87,42 @@ Vlastník môže zaregistrovať jednorazový časový trigger cez `POST /v1/rule
 
 Vlastník môže zaregistrovať aj stavový trigger `{"type":"device_state","device_id":"ha:light.living","capability_id":"power","value":true}` pre zariadenie v aktuálnom HA inventári. HA WebSocket udalosť ho vyhodnotí iba pri známej zmene `off → on`, platnom kontexte poskytovateľa a bez zhody s vlastným alebo neistým povelom Genesis. Rovnaký kontext pre daný plán a revíziu vytvorí iba jeden výskyt. Pri chýbajúcom kontexte, neznámom starom stave alebo neistom pôvode sa výskyt nevytvorí.
 
-Výskyt **nie je vykonanie plánu ani povelu**. Zatiaľ sa iba uloží a vypíše do diagnostického logu. Fyzické správanie a pôvod HA udalostí treba overiť na pilotnom zariadení.
+Výskyt sám **nie je vykonanie plánu ani povelu**. Beh vznikne iba pre výskyt schválenej revízie plánu (pozri ELYSIUM-503 nižšie). Výskyt holého triggera z `POST /v1/rule-triggers` bez schváleného plánu sa zapíše ako `skipped:not_approved`. Fyzické správanie a pôvod HA udalostí treba overiť na pilotnom zariadení.
 
 ## Ručné vykonanie plánu (ELYSIUM-466)
 
-`POST /v1/plans/run` prijíma `run_id` a v1 `plan` pre manuálny trigger. Skontroluje autentifikovaného volajúceho, domácnosť, živý HA inventár, typ `power`, podmienky a poradie závislostí. Nepodporované potvrdenie, citlivé zariadenie, `notify` a `compensate` odmietne pred prvým povelom. Pred odoslaním založí trvalý beh a rezervuje každý krok. Pokračuje len po `device_confirmed`; `provider_confirmed` alebo neistý výsledok zastaví beh ako `unknown`. Rovnaké `run_id` nič druhýkrát neodošle. `GET /v1/plans/runs/{run_id}` vráti výsledok. Po reštarte sa prerušený beh zmení na `unknown`.
+`POST /v1/plans/run` prijíma `run_id` a v1 `plan` pre manuálny trigger. Skontroluje autentifikovaného volajúceho, domácnosť, živý HA inventár, typ `power`, podmienky a poradie závislostí. Nepodporované potvrdenie, citlivé zariadenie a `notify` odmietne pred prvým povelom. Pred odoslaním založí trvalý beh a rezervuje každý krok. Pokračuje len po `device_confirmed`; `provider_confirmed` alebo neistý výsledok zastaví beh ako `unknown`. Rovnaké `run_id` nič druhýkrát neodošle. `GET /v1/plans/runs/{run_id}` vráti výsledok. Po reštarte sa prerušený beh zmení na `unknown` a otvorí incident `interrupted`.
 
-Toto API zatiaľ nie je overené na pilotnom zariadení. Automatické spúšťanie z uložených triggerov, limitované retry a kompenzácia sú sledované v ELYSIUM-503.
+Toto API zatiaľ nie je overené na pilotnom zariadení.
+
+## Opakovanie, kompenzácia a spúšťanie z triggerov (ELYSIUM-503)
+
+**Opakovanie.** Krok sa zopakuje najviac dvakrát (`plan_exec::RETRY_LIMIT`), a to iba vtedy, keď povel dokázateľne neopustil Genesis. Ide o `failed` s dôvodom `ha_unavailable`: spojenie alebo autentifikácia s HA zlyhali pred `call_service`. Rovnako sa opakuje zariadenie, ktoré pri odoslaní nebolo v inventári alebo nebolo online. Každý pokus je nový povel s novým `command_id` a idempotency key. Krok ukazuje posledný pokus a predošlý pokus ostáva v ledgeri ako `failed`. Odmietnutý povel (`provider_rejected`) ani neistý povel (`unknown`) sa neopakuje nikdy. Odmietnutie by sa zopakovalo a neistý povel už mohol zariadenie zmeniť. Medzi pokusmi sa uvoľní zámok ledgeru.
+
+**Kompenzácia.** Krok s `on_failure: compensate`, ktorý neskončí `device_confirmed`, vráti skôr potvrdené kroky toho istého behu v opačnom poradí. Ak plán nejaký `compensate` krok obsahuje, executor pred každým krokom prečíta stav zariadenia priamo z HA cez `get_states`, nie z inventára. Krok sa vráti iba vtedy, keď `plan_exec::compensation` dokáže všetky tieto podmienky:
+
+* stav pred krokom je známy a líši sa od hodnoty kroku (ak sa nelíši, nič sa neposiela: `not_needed`),
+* po kroku nebol prijatý iný povel Genesis na to isté fyzické zariadenie, ktorý by dokázateľne zlyhal (`newer_action`),
+* čerstvé čítanie z HA vráti hodnotu kroku (`state_changed`) a ten istý HA **context** ako potvrdenie kroku (`foreign_change`). Každá neskoršia zmena má nový context, aj keď niekto zariadenie vypne a znova zapne. Nový context má aj zmena iba atribútu; vtedy sa nevracia nič a vznikne incident.
+
+Kontrola aj vrátenie prebehnú pod jedným zámkom ledgeru, takže medzi ne nevstúpi iný povel Genesis. Vrátenie je nový povel s akciou `compensation`. Keď sa nedá dokázať, zapíše sa `compensation_skipped` s dôvodom. Beh vtedy skončí `unknown` a otvorí incident `compensation_unsafe:<dôvod>`. Výsledné stavy behu sú `completed`, `failed`, `compensated` (všetko dokázateľne vrátené) a `unknown` (vždy s incidentom). Retry a kompenzácie sú v potvrdení behu v poli `actions`, otvorené incidenty v poli `incidents`.
+
+**Incidenty.** Otvorené incidenty behov sú v `GET /v1/alerts` medzi `critical`. Vlastník ich po kontrole zariadení zavrie cez `POST /v1/plans/incidents/{incident_id}/resolve`. Beh pritom ostane `unknown`, pretože vyriešenie nevymýšľa výsledok.
+
+**Schválenie a trigger.** `POST /v1/plans/approve` prijme v1 plán s triggerom `at` alebo `device_state` (boolean `power`). Volať ho môže iba vlastník a `actor` plánu musí byť on sám. Plán prejde rovnakými kontrolami ako ručný beh, okrem aktuálnej hodnoty podmienok, ktoré sa vyhodnotia až pri výskyte. Potom sa uloží presne táto revízia a zaregistruje sa jej trigger. Opätovné schválenie rovnakého dokumentu nič nezmení. Iný obsah pod tou istou revíziou vráti `409`. Novšia revízia nahradí aktívny trigger.
+
+**Vykonanie výskytu.** Každých 5 sekúnd sa vyberú výskyty bez rozhodnutia. Každý výskyt dostane práve jedno rozhodnutie v `rule_fire_outcomes`: buď `run` s ID behu, alebo `skipped:<dôvod>`. Beh má deterministické ID `fire:<sha256(plan, revízia, výskyt)>`. Ak sa jednotka zastaví po založení behu, po reštarte sa nájde existujúci beh (`unknown` s incidentom) a nič sa neodošle druhýkrát. Spustí sa **uložená** revízia z výskytu, nikdy novšia úprava. Výskyt sa preskočí v týchto prípadoch:
+
+* je starší ako 10 minút (`missed_window`; pri `at` sa počíta od plánovaného času),
+* nie je schválený (`not_approved`),
+* vlastníkovi, ktorý plán schválil, bola zrušená kreditíva (`approver_revoked`),
+* podmienky neplatia (`conditions_not_met`),
+* plán zlyhá v inej kontrole (`capability`, `role`, …),
+* plán siaha na citlivé zariadenie (`sensitive_device`).
+
+Povely behu z triggera nesú aktéra `automation` s ID behu.
+
+Fyzické overenie na HA Green (`get_states` context, opakovanie po výpadku HA, vrátenie zariadenia) zatiaľ neprebehlo.
 
 ## Simulácia konfliktov pravidiel (ELYSIUM-467)
 

@@ -14,6 +14,7 @@ use crate::{
         Actor, ActorType, CommandRequest, Evidence, EvidenceKind, Ledger, LedgerError, Snapshot,
         Status,
     },
+    plan_exec::Readback,
 };
 
 type Socket =
@@ -293,6 +294,59 @@ pub async fn run_power_command(
         return Ok(snapshot);
     }
     Ok(execute(config, &device, desired, ledger, &command_id, actor).await?)
+}
+
+/// Fresh state of one entity, read from Home Assistant with `get_states` right
+/// now (not the inventory's last event). `None` when HA cannot be asked or
+/// does not know the entity: the caller must then treat the state as unknown.
+pub async fn read_back(config: &HaConfig, entity_id: &str) -> Option<Readback> {
+    tokio::time::timeout(Duration::from_secs(8), read_state(config, entity_id))
+        .await
+        .ok()
+        .flatten()
+}
+
+async fn read_state(config: &HaConfig, entity_id: &str) -> Option<Readback> {
+    let (mut socket, _) = connect_async(&config.websocket_url).await.ok()?;
+    if next_json(&mut socket).await.ok()?["type"] != "auth_required" {
+        return None;
+    }
+    send_json(
+        &mut socket,
+        json!({"type":"auth","access_token":config.token}),
+    )
+    .await
+    .ok()?;
+    if next_json(&mut socket).await.ok()?["type"] != "auth_ok" {
+        return None;
+    }
+    send_json(&mut socket, json!({"id":1,"type":"get_states"}))
+        .await
+        .ok()?;
+    loop {
+        let message = next_json(&mut socket).await.ok()?;
+        if message["type"] != "result" || message["id"] != 1 {
+            continue;
+        }
+        if message["success"] != true {
+            return None;
+        }
+        let state = message["result"]
+            .as_array()?
+            .iter()
+            .find(|state| state["entity_id"] == entity_id)?;
+        return Some(Readback {
+            power: match state["state"].as_str() {
+                Some("on") => Some(true),
+                Some("off") => Some(false),
+                _ => None,
+            },
+            context_id: state["context"]["id"]
+                .as_str()
+                .filter(|id| valid_reference(id))
+                .map(str::to_owned),
+        });
+    }
 }
 
 /// Vykoná rozhodnutie Behavior enginu ako časovo obmedzený unlock.
