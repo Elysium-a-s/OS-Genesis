@@ -29,6 +29,21 @@ Verzia `0.1.4` prináša ELYSIUM-353 až ELYSIUM-357: skutočný stav povelu a l
 
 Verzia `0.1.5` prináša ELYSIUM-358 až ELYSIUM-360: hlasový povel a potvrdenie citlivej akcie v paneli, prevádzkové centrum so zálohou a prehľadom stavu, a verzovaný iOS projekt. Je publikovaná (`sha256:cb9b0e0f…`, tá istá ako nemenná `sha-556c43d`) — to znamená stiahnuteľná, nie overená: na skutočný Home Assistant Green ju zatiaľ nikto nenainštaloval. ELYSIUM-361 (odmietnutie nešifrovaného spojenia mimo lokálnej siete) je v `main` až po `0.1.5`, takže vo vydanej verzii nie je.
 
+Verzia `0.1.6` prináša všetko, čo je v `main` po `0.1.5`:
+- ELYSIUM-361: odmietnutie nešifrovaného spojenia mimo lokálnej siete.
+- Lokálne triggery a ručné vykonanie plánu (ELYSIUM-465 a 466).
+- Simulácia a prenos pravidiel (ELYSIUM-467 a 468).
+- Zdravie adaptéra a rozpočet incidentov (ELYSIUM-470 a 471).
+- Hlasová relácia a pamäť (ELYSIUM-473 a 474).
+- Rozpočet proaktívnych návrhov (ELYSIUM-475).
+- Fyzická identita zariadení (ELYSIUM-477).
+- Hosťovské oprávnenia (ELYSIUM-482).
+- Osobné údaje (ELYSIUM-484).
+- Podpora so súhlasom (ELYSIUM-485).
+- Bezpečné opakovanie povelu, kompenzácia a spúšťanie schválených plánov z triggerov (ELYSIUM-503).
+
+Postup fyzického overenia ELYSIUM-503 je v [docs/ELYSIUM-503-overenie.md](../docs/ELYSIUM-503-overenie.md). Audit premenných prostredia znova nenašiel nič tmavé: všetko, čo core číta, `run.sh` nastavuje, okrem `GENESIS_LOG`. Aj táto verzia je po vydaní len stiahnuteľná, nie overená na skutočnom Green.
+
 Pri `0.1.5` som znova prešiel, čo core číta z prostredia a čo mu app nastavuje. Tentoraz nič tmavé nepribudlo: jediná premenná, ktorú `run.sh` nenastavuje, je `GENESIS_LOG` — úroveň logovania s funkčným predvolením, teda ladenie, nie funkcia. Vystavená ako možnosť app nie je a tento release ju nepridáva.
 
 ### Čo bolo v obraze a nedalo sa zapnúť
