@@ -4,7 +4,7 @@ Automatické testy overujú opakovanie povelu, kompenzáciu aj spúšťanie z tr
 
 ## Čo treba
 
-- **OS Genesis Pilot 0.1.6** alebo novší, prvá verzia s ELYSIUM-503. Aktualizuje sa v *Nastavenia → Doplnky → OS Genesis Pilot → Aktualizovať*. Ak sa aktualizácia neponúka, v obchode doplnkov daj *⋮ → Skontrolovať aktualizácie*.
+- **OS Genesis Pilot 0.1.6** alebo novší, prvá verzia s ELYSIUM-503. Vo verzii `0.1.7` pribudli náhľad scény (`POST /v1/plans/preview`) a vysvetlenie stavu (`GET /v1/devices/{id}/explanation`). Aktualizuje sa v *Nastavenia → Doplnky → OS Genesis Pilot → Aktualizovať*. Ak sa aktualizácia neponúka, v obchode doplnkov daj *⋮ → Skontrolovať aktualizácie*.
 - **Dve bezpečné svetlá alebo zásuvky** (doména `light` alebo `switch`). Ďalej sa volajú **A** a **B**. Nepoužívaj nič, čo nesmie samo cvaknúť, teda kotol, zámok ani bránu.
 - **Notebook v tej istej sieti** s `curl` a `jq`.
 - **`write_token`** z nastavení Genesis app. Token ani cookie nikam neposielaj a neukladaj do Gitu ani Jiry.

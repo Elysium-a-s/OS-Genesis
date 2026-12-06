@@ -44,6 +44,13 @@ Verzia `0.1.6` prináša všetko, čo je v `main` po `0.1.5`:
 
 Postup fyzického overenia ELYSIUM-503 je v [docs/ELYSIUM-503-overenie.md](../docs/ELYSIUM-503-overenie.md). Audit premenných prostredia znova nenašiel nič tmavé: všetko, čo core číta, `run.sh` nastavuje, okrem `GENESIS_LOG`. Je publikovaná (`sha256:83fd3b0d…`, tá istá ako nemenná `sha-0b124f7`). To znamená, že sa dá stiahnuť, nie že je overená na skutočnom Green.
 
+Verzia `0.1.7` prináša tri zmeny, ktoré sú v `main` po `0.1.6`:
+- ELYSIUM-459: vysvetlenie, prečo je zariadenie v danom stave, a časová os udalostí a incidentov.
+- ELYSIUM-458: náhľad scény pred spustením a jednorazové potvrdenie citlivých krokov.
+- ELYSIUM-487: `revert` z Behavior hlási `withdrawn` iba po potvrdení zariadením, inak `withdrawn_unconfirmed` s incidentom.
+
+Backend už pred zmazaním cieľa alebo režimu posiela `revert` (FastAPI-module #435). Kým jednotka nemá `0.1.7`, nepotvrdené uzavretie ešte odpovedá `withdrawn`. Audit premenných prostredia je nezmenený: `run.sh` nastavuje všetko, čo core číta, okrem `GENESIS_LOG`. Ani táto verzia nie je po vydaní overená na skutočnom Green.
+
 Pri `0.1.5` som znova prešiel, čo core číta z prostredia a čo mu app nastavuje. Tentoraz nič tmavé nepribudlo: jediná premenná, ktorú `run.sh` nenastavuje, je `GENESIS_LOG` — úroveň logovania s funkčným predvolením, teda ladenie, nie funkcia. Vystavená ako možnosť app nie je a tento release ju nepridáva.
 
 ### Čo bolo v obraze a nedalo sa zapnúť
