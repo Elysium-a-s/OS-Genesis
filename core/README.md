@@ -122,7 +122,7 @@ Kontrola aj vrátenie prebehnú pod jedným zámkom ledgeru, takže medzi ne nev
 
 Povely behu z triggera nesú aktéra `automation` s ID behu.
 
-Fyzické overenie na HA Green (`get_states` context, opakovanie po výpadku HA, vrátenie zariadenia) zatiaľ neprebehlo.
+Fyzické overenie na HA Green (`get_states` context, opakovanie po výpadku HA, vrátenie zariadenia) zatiaľ neprebehlo. Postup je v [docs/ELYSIUM-503-overenie.md](../docs/ELYSIUM-503-overenie.md) a vyžaduje HA app `0.1.6`.
 
 ## Simulácia konfliktov pravidiel (ELYSIUM-467)
 
