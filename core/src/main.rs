@@ -26,8 +26,8 @@ use genesis_core::{
     ha_command::{self, ExecutionError},
     identity::{self, Role},
     ledger::{Actor, ActorType, CommandRequest, Ledger, LedgerError, Snapshot, Status},
-    physical_identity, plan_run, privacy, proactive,
-    rule_plan::{self, Plan, Rejection},
+    physical_identity, plan_exec, plan_run, privacy, proactive,
+    rule_plan::{self, FailurePolicy, Plan, Rejection},
     rule_portability::{self, PortableRule},
     rule_simulation,
     rule_trigger::{self, RuleTrigger, Trigger},
@@ -274,6 +274,11 @@ fn app(state: AppState) -> Router {
         .route("/v1/plans/simulate", axum::routing::post(simulate_rules))
         .route("/v1/plans/run", axum::routing::post(run_manual_plan))
         .route("/v1/plans/runs/{run_id}", get(get_plan_run))
+        .route("/v1/plans/approve", axum::routing::post(approve_plan))
+        .route(
+            "/v1/plans/incidents/{incident_id}/resolve",
+            axum::routing::post(resolve_plan_incident),
+        )
         .route("/v1/diagnostics", get(diagnostics))
         .route(
             "/v1/support/access",
@@ -819,7 +824,7 @@ async fn run_manual_plan(
         actor_type: ActorType::User,
         actor_id: caller.actor_id,
     };
-    let mut ledger = state.ledger.lock().await;
+    let ledger = state.ledger.lock().await;
     if plan_run::get(&ledger, &state.household_id, &input.run_id)
         .map_err(map_ledger_error)?
         .is_some()
@@ -843,15 +848,7 @@ async fn run_manual_plan(
         &validation_devices,
     )
     .map_err(map_plan_rejection)?;
-    if input.plan.steps.iter().any(|step| {
-        state.sensitive_devices.contains(&step.device_id)
-            || validation_devices.iter().any(|device| {
-                device.device_id == step.device_id
-                    && state
-                        .sensitive_devices
-                        .contains(&format!("ha:{}", device.provider_device_ref))
-            })
-    }) {
+    if touches_sensitive(&state, &input.plan, &validation_devices) {
         return Err(StatusCode::UNPROCESSABLE_ENTITY);
     }
     let ha_config = state
@@ -866,46 +863,430 @@ async fn run_manual_plan(
             .map(Json)
             .ok_or(StatusCode::NOT_FOUND);
     }
-    for index in order {
-        let step = &input.plan.steps[index];
-        let command_id = format!("cmd:{}", Uuid::new_v4());
-        plan_run::reserve_step(&ledger, &input.run_id, &step.step_id, &command_id)
-            .map_err(map_ledger_error)?;
-        let request = CommandRequest {
-            household_id: state.household_id.clone(),
-            command_id,
-            device_id: step.device_id.clone(),
-            capability_id: step.capability_id.clone(),
-            value: step.value.clone(),
-            actor: actor.clone(),
-            idempotency_key: format!("plan:step:{}", Uuid::new_v4()),
-            correlation_id: input.run_id.clone(),
-        };
-        let outcome =
-            ha_command::run_power_command(ha_config, &state.inventory, &mut ledger, request).await;
-        let status = match outcome {
-            Ok(snapshot) => snapshot.status,
-            Err(error) => {
-                tracing::warn!(%error, run_id = %input.run_id, step_id = %step.step_id, "plan step outcome cannot be proven");
-                Status::Unknown
-            }
-        };
-        plan_run::settle_step(&ledger, &input.run_id, &step.step_id, status.clone())
-            .map_err(map_ledger_error)?;
-        if status != Status::DeviceConfirmed {
-            let run_state = if status == Status::Failed {
-                "failed"
-            } else {
-                "unknown"
+    drop(ledger);
+    execute_plan(
+        &state,
+        ha_config,
+        &input.run_id,
+        &input.plan,
+        &order,
+        &actor,
+    )
+    .await
+    .map(Json)
+    .map_err(map_ledger_error)
+}
+
+/// A plan never touches a device configured as sensitive, whether a person
+/// runs it or a trigger does.
+fn touches_sensitive(state: &AppState, plan: &Plan, devices: &[ha::Device]) -> bool {
+    plan.steps.iter().any(|step| {
+        state.sensitive_devices.contains(&step.device_id)
+            || devices.iter().any(|device| {
+                device.device_id == step.device_id
+                    && state
+                        .sensitive_devices
+                        .contains(&format!("ha:{}", device.provider_device_ref))
+            })
+    })
+}
+
+/// Pause before sending a command again that provably never left Genesis.
+const PLAN_RETRY_BACKOFF: Duration = if cfg!(test) {
+    Duration::from_millis(20)
+} else {
+    Duration::from_millis(750)
+};
+
+/// Runs a reserved plan in dependency order (ELYSIUM-503).
+///
+/// Each step holds the ledger lock for its command, as every other command
+/// path does, so no Genesis command interleaves with it. The lock is released
+/// between retries. A step that is not device-confirmed stops the run; with
+/// `on_failure: compensate`, the earlier confirmed steps are undone in reverse
+/// order, each only when `plan_exec::compensation` proves it safe.
+async fn execute_plan(
+    state: &AppState,
+    ha_config: &HaConfig,
+    run_id: &str,
+    plan: &Plan,
+    order: &[usize],
+    actor: &Actor,
+) -> Result<plan_run::RunReceipt, LedgerError> {
+    let result = execute_steps(state, ha_config, run_id, plan, order, actor).await;
+    if let Err(error) = &result {
+        // A run must not stay `running` until the next restart: what was sent
+        // is not known, so it ends `unknown` with an incident right away.
+        tracing::error!(%error, run_id, "plan run aborted by a ledger error");
+        let ledger = state.ledger.lock().await;
+        let _ = plan_run::open_incident(&ledger, &state.household_id, run_id, "executor_error");
+        let _ = plan_run::finish(&ledger, run_id, "unknown");
+    }
+    result
+}
+
+async fn execute_steps(
+    state: &AppState,
+    ha_config: &HaConfig,
+    run_id: &str,
+    plan: &Plan,
+    order: &[usize],
+    actor: &Actor,
+) -> Result<plan_run::RunReceipt, LedgerError> {
+    // The state before a step is read only when some step may ask to undo it.
+    let may_compensate = plan
+        .steps
+        .iter()
+        .any(|step| step.on_failure == FailurePolicy::Compensate);
+    let mut confirmed: Vec<(usize, Option<bool>)> = Vec::new();
+    for &index in order {
+        let step = &plan.steps[index];
+        let desired = step
+            .value
+            .as_bool()
+            .ok_or(LedgerError::Invalid("plan step value"))?;
+        let mut prior = None;
+        let mut attempt = 0;
+        let status = loop {
+            let command_id = format!("cmd:{}", Uuid::new_v4());
+            let (status, retry) = {
+                let mut ledger = state.ledger.lock().await;
+                if attempt == 0 {
+                    plan_run::reserve_step(&ledger, run_id, &step.step_id, &command_id)?;
+                    if may_compensate {
+                        prior = read_power(state, ha_config, &mut ledger, &step.device_id)
+                            .await?
+                            .and_then(|readback| readback.power);
+                    }
+                } else {
+                    plan_run::retry_step(&ledger, run_id, &step.step_id, &command_id)?;
+                }
+                let outcome = send_plan_command(
+                    state,
+                    ha_config,
+                    &mut ledger,
+                    PlanCommand {
+                        run_id,
+                        command_id,
+                        device_id: &step.device_id,
+                        capability_id: &step.capability_id,
+                        value: desired,
+                        actor,
+                        purpose: "step",
+                    },
+                )
+                .await?;
+                plan_run::settle_step(&ledger, run_id, &step.step_id, outcome.0.clone())?;
+                if attempt > 0 {
+                    plan_run::settle_action(&ledger, run_id, &step.step_id, outcome.0.clone())?;
+                }
+                outcome
             };
-            return plan_run::finish(&ledger, &input.run_id, run_state)
-                .map(Json)
-                .map_err(map_ledger_error);
+            if retry && attempt < plan_exec::RETRY_LIMIT {
+                attempt += 1;
+                tokio::time::sleep(PLAN_RETRY_BACKOFF * attempt).await;
+                continue;
+            }
+            break status;
+        };
+        if status == Status::DeviceConfirmed {
+            confirmed.push((index, prior));
+            continue;
+        }
+        tracing::warn!(run_id, step_id = %step.step_id, ?status, "plan step not confirmed; the run stops");
+        let mut problem = (status != Status::Failed).then(|| "step_result_unverified".to_owned());
+        let compensate = step.on_failure == FailurePolicy::Compensate && !confirmed.is_empty();
+        if compensate {
+            for &(done, prior) in confirmed.iter().rev() {
+                if let Err(reason) =
+                    compensate_step(state, ha_config, run_id, &plan.steps[done], prior, actor)
+                        .await?
+                {
+                    problem.get_or_insert(reason);
+                }
+            }
+        }
+        let ledger = state.ledger.lock().await;
+        let run_state = match (&problem, compensate) {
+            (Some(reason), _) => {
+                plan_run::open_incident(&ledger, &state.household_id, run_id, reason)?;
+                "unknown"
+            }
+            (None, true) => "compensated",
+            (None, false) => "failed",
+        };
+        return plan_run::finish(&ledger, run_id, run_state);
+    }
+    let ledger = state.ledger.lock().await;
+    plan_run::finish(&ledger, run_id, "completed")
+}
+
+struct PlanCommand<'a> {
+    run_id: &'a str,
+    command_id: String,
+    device_id: &'a str,
+    capability_id: &'a str,
+    value: bool,
+    actor: &'a Actor,
+    purpose: &'static str,
+}
+
+/// Sends one plan command under the caller's ledger lock. Returns its status
+/// and whether it provably never left Genesis, so a new command may follow.
+async fn send_plan_command(
+    state: &AppState,
+    ha_config: &HaConfig,
+    ledger: &mut Ledger,
+    command: PlanCommand<'_>,
+) -> Result<(Status, bool), LedgerError> {
+    let request = CommandRequest {
+        household_id: state.household_id.clone(),
+        command_id: command.command_id,
+        device_id: command.device_id.to_owned(),
+        capability_id: command.capability_id.to_owned(),
+        value: Value::Bool(command.value),
+        actor: command.actor.clone(),
+        idempotency_key: format!("plan:{}:{}", command.purpose, Uuid::new_v4()),
+        correlation_id: command.run_id.to_owned(),
+    };
+    match ha_command::run_power_command(ha_config, &state.inventory, ledger, request).await {
+        Ok(snapshot) => {
+            let retry = plan_exec::retry_safe(&snapshot);
+            Ok((snapshot.status, retry))
+        }
+        // Refused before the ledger accepted anything: nothing was sent.
+        Err(ExecutionError::UnknownDevice | ExecutionError::NotExecutable) => {
+            Ok((Status::Failed, true))
+        }
+        Err(error) => {
+            tracing::warn!(%error, run_id = command.run_id, "plan command outcome cannot be proven");
+            Ok((Status::Unknown, false))
         }
     }
-    plan_run::finish(&ledger, &input.run_id, "completed")
-        .map(Json)
-        .map_err(map_ledger_error)
+}
+
+/// Reads the device's state from HA right now. `None` when the device or HA
+/// cannot be reached.
+async fn read_power(
+    state: &AppState,
+    ha_config: &HaConfig,
+    // `&mut`, not `&`: a shared ledger reference held across an await would
+    // make the future `!Send`.
+    ledger: &mut Ledger,
+    device_id: &str,
+) -> Result<Option<plan_exec::Readback>, LedgerError> {
+    let live = state.inventory.devices().await;
+    let Some(device) = physical_identity::resolve(ledger, &state.household_id, device_id, &live)?
+    else {
+        return Ok(None);
+    };
+    Ok(ha_command::read_back(ha_config, &device.provider_device_ref).await)
+}
+
+/// Undoes one confirmed step if `plan_exec::compensation` proves it safe.
+/// `Ok(Err(reason))` means the step's change stays without proof that undoing
+/// it would be right; the run then ends `unknown` with an incident.
+async fn compensate_step(
+    state: &AppState,
+    ha_config: &HaConfig,
+    run_id: &str,
+    step: &rule_plan::Step,
+    prior: Option<bool>,
+    actor: &Actor,
+) -> Result<Result<(), String>, LedgerError> {
+    let value = step
+        .value
+        .as_bool()
+        .ok_or(LedgerError::Invalid("plan step value"))?;
+    // One lock from the check to the undo: no Genesis command can slip between.
+    let mut ledger = state.ledger.lock().await;
+    let command_id =
+        plan_run::step_command(&ledger, run_id, &step.step_id)?.ok_or(LedgerError::NotFound)?;
+    let confirmed_context = ledger
+        .get(&command_id)?
+        .and_then(|snapshot| snapshot.evidence)
+        .map(|evidence| evidence.reference);
+    let live = state.inventory.devices().await;
+    let target = physical_identity::resolve(&ledger, &state.household_id, &step.device_id, &live)?
+        .map(|device| device.provider_device_ref);
+    let mut newer_command = false;
+    for later in plan_run::later_commands(&ledger, &state.household_id, &command_id)? {
+        let other = physical_identity::resolve(
+            &ledger,
+            &state.household_id,
+            &later.request.device_id,
+            &live,
+        )?
+        .map(|device| device.provider_device_ref);
+        // An unresolvable target might be this device under another name.
+        if other.is_none() || other == target {
+            newer_command = true;
+            break;
+        }
+    }
+    let readback = match &target {
+        Some(entity) => ha_command::read_back(ha_config, entity).await,
+        None => None,
+    };
+    let decision = plan_exec::compensation(
+        &plan_exec::CompletedStep {
+            value,
+            prior,
+            confirmed_context: confirmed_context.as_deref(),
+            newer_command,
+        },
+        readback.as_ref(),
+    );
+    match decision {
+        plan_exec::Compensation::NotNeeded => {
+            plan_run::record_action(
+                &ledger,
+                run_id,
+                &step.step_id,
+                "compensation_skipped",
+                None,
+                "not_needed",
+                Some("prior_state_equal"),
+            )?;
+            Ok(Ok(()))
+        }
+        plan_exec::Compensation::Unsafe(reason) => {
+            plan_run::record_action(
+                &ledger,
+                run_id,
+                &step.step_id,
+                "compensation_skipped",
+                None,
+                "unsafe",
+                Some(reason),
+            )?;
+            Ok(Err(format!("compensation_unsafe:{reason}")))
+        }
+        plan_exec::Compensation::Undo(restore) => {
+            let undo_id = format!("cmd:{}", Uuid::new_v4());
+            plan_run::record_action(
+                &ledger,
+                run_id,
+                &step.step_id,
+                "compensation",
+                Some(&undo_id),
+                "reserved",
+                Some(if restore { "restore:on" } else { "restore:off" }),
+            )?;
+            let (status, _) = send_plan_command(
+                state,
+                ha_config,
+                &mut ledger,
+                PlanCommand {
+                    run_id,
+                    command_id: undo_id,
+                    device_id: &step.device_id,
+                    capability_id: &step.capability_id,
+                    value: restore,
+                    actor,
+                    purpose: "compensation",
+                },
+            )
+            .await?;
+            plan_run::settle_action(&ledger, run_id, &step.step_id, status.clone())?;
+            Ok(match status {
+                Status::DeviceConfirmed => Ok(()),
+                Status::Failed => Err("compensation_failed".to_owned()),
+                _ => Err("compensation_unverified".to_owned()),
+            })
+        }
+    }
+}
+
+/// The owner approves one exact revision of a plan with a time or
+/// device-state trigger (ELYSIUM-503). A fire runs that stored revision, never
+/// a newer edit; approving a newer revision replaces the active trigger, and
+/// an approved revision cannot change afterwards.
+async fn approve_plan(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(plan): Json<Plan>,
+) -> Result<StatusCode, StatusCode> {
+    let caller = household_owner(&headers, &state).await?;
+    let actor = Actor {
+        actor_type: ActorType::User,
+        actor_id: caller.actor_id.clone(),
+    };
+    let trigger = match &plan.trigger {
+        rule_plan::Trigger::At { at } => Trigger::At { at: at.clone() },
+        rule_plan::Trigger::DeviceState {
+            device_id,
+            capability_id,
+            value,
+        } => Trigger::DeviceState {
+            device_id: device_id.clone(),
+            capability_id: capability_id.clone(),
+            value: value.as_bool().ok_or(StatusCode::UNPROCESSABLE_ENTITY)?,
+        },
+        rule_plan::Trigger::Manual => return Err(StatusCode::UNPROCESSABLE_ENTITY),
+    };
+    let devices = state.inventory.devices().await;
+    let rooms = state.ha_registry.snapshot().await;
+    let ledger = state.ledger.lock().await;
+    physical_identity::observe(&ledger, &state.household_id, &devices, &rooms)
+        .map_err(map_ledger_error)?;
+    let validation_devices =
+        physical_identity::with_physical_aliases(&ledger, &state.household_id, &devices)
+            .map_err(map_ledger_error)?;
+    rule_plan::validate_for_approval(
+        &plan,
+        &state.household_id,
+        &actor,
+        Role::Owner,
+        &validation_devices,
+    )
+    .map_err(map_plan_rejection)?;
+    if touches_sensitive(&state, &plan, &validation_devices) {
+        return Err(StatusCode::UNPROCESSABLE_ENTITY);
+    }
+    if let Trigger::DeviceState {
+        device_id,
+        capability_id,
+        ..
+    } = &trigger
+    {
+        let known = validation_devices.iter().any(|device| {
+            device.device_id == device_id.as_str() && device.capability_id == capability_id.as_str()
+        });
+        if !known {
+            return Err(StatusCode::UNPROCESSABLE_ENTITY);
+        }
+    }
+    plan_run::approve(&ledger, &plan, &caller.actor_id).map_err(map_ledger_error)?;
+    rule_trigger::register(
+        &ledger,
+        &RuleTrigger {
+            household_id: plan.household_id.clone(),
+            plan_id: plan.plan_id.clone(),
+            revision: plan.revision,
+            trigger,
+        },
+    )
+    .map_err(map_ledger_error)?;
+    Ok(StatusCode::CREATED)
+}
+
+/// The owner checked the devices of an uncertain run. The run stays
+/// `unknown`; only the alert goes away.
+async fn resolve_plan_incident(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(incident_id): Path<String>,
+) -> Result<StatusCode, StatusCode> {
+    household_owner(&headers, &state).await?;
+    let ledger = state.ledger.lock().await;
+    if plan_run::resolve_incident(&ledger, &state.household_id, &incident_id)
+        .map_err(map_ledger_error)?
+    {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err(StatusCode::NOT_FOUND)
+    }
 }
 
 async fn get_plan_run(
@@ -2036,7 +2417,14 @@ async fn list_alerts(
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let proactive =
         alerts::suggestions_enabled(&ledger, &state.household_id).map_err(map_ledger_error)?;
-    Ok(Json(alerts::build(&link, &grants, proactive)))
+    let plan_incidents =
+        plan_run::open_incidents(&ledger, &state.household_id).map_err(map_ledger_error)?;
+    Ok(Json(alerts::build(
+        &link,
+        &grants,
+        &plan_incidents,
+        proactive,
+    )))
 }
 
 #[derive(Deserialize)]
@@ -2061,9 +2449,12 @@ async fn update_alert_preferences(
     .map_err(map_ledger_error)?;
     let grants = grant::overview(&ledger, &state.household_id)
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let plan_incidents =
+        plan_run::open_incidents(&ledger, &state.household_id).map_err(map_ledger_error)?;
     Ok(Json(alerts::build(
         &link,
         &grants,
+        &plan_incidents,
         input.proactive_suggestions_enabled,
     )))
 }
@@ -2362,12 +2753,139 @@ async fn rule_trigger_sweeper(ledger: Arc<Mutex<Ledger>>, household_id: String) 
         match rule_trigger::due(&ledger, &household_id, Utc::now()) {
             Ok(fires) => {
                 for fire in fires {
-                    tracing::info!(plan_id = %fire.plan_id, revision = fire.revision, "rule trigger claimed; no device action sent");
+                    tracing::info!(plan_id = %fire.plan_id, revision = fire.revision, "rule trigger claimed");
                 }
             }
             Err(error) => tracing::warn!(%error, "rule trigger pass failed"),
         }
     }
+}
+
+/// How often claimed fires are picked up for a run.
+const RULE_RUN_TICK: Duration = Duration::from_secs(5);
+
+/// A fire is not run late: the owner approved "at 20:00" or "when the door
+/// opens", not "whenever the unit is back".
+const FIRE_GRACE_MINUTES: i64 = 10;
+
+/// Runs claimed trigger fires of owner-approved plans (ELYSIUM-503).
+async fn rule_run_executor(state: AppState) {
+    let mut ticker = tokio::time::interval(RULE_RUN_TICK);
+    loop {
+        ticker.tick().await;
+        if let Err(error) = execute_rule_fires(&state, Utc::now()).await {
+            tracing::warn!(%error, "rule run pass failed");
+        }
+    }
+}
+
+/// Decides every claimed fire without an outcome: one run of the exact
+/// approved revision, or a recorded reason why not. Never both, never twice.
+async fn execute_rule_fires(state: &AppState, now: DateTime<Utc>) -> Result<usize, LedgerError> {
+    let fires = {
+        let ledger = state.ledger.lock().await;
+        plan_run::unhandled_fires(&ledger, &state.household_id)?
+    };
+    for fire in &fires {
+        // One broken fire must not hold back the others; it stays undecided
+        // and is looked at again (or skipped as late) on the next pass.
+        if let Err(error) = run_fire(state, fire, now).await {
+            tracing::warn!(%error, plan_id = %fire.plan_id, "rule fire could not be decided");
+        }
+    }
+    Ok(fires.len())
+}
+
+fn fire_time(fire: &rule_trigger::Fire) -> Option<DateTime<Utc>> {
+    let raw = fire
+        .occurrence_key
+        .strip_prefix("at:")
+        .unwrap_or(&fire.claimed_at);
+    DateTime::parse_from_rfc3339(raw)
+        .ok()
+        .map(|time| time.with_timezone(&Utc))
+}
+
+fn rejection_code(rejection: Rejection) -> &'static str {
+    match rejection {
+        Rejection::Contract => "contract",
+        Rejection::ForeignHousehold => "foreign_household",
+        Rejection::Actor => "actor",
+        Rejection::Role => "role",
+        Rejection::Confirmation => "confirmation",
+        Rejection::Capability => "capability",
+        Rejection::StaleState => "conditions_not_met",
+        Rejection::Dependency => "dependency",
+    }
+}
+
+fn skip_fire(ledger: &Ledger, fire: &rule_trigger::Fire, reason: &str) -> Result<(), LedgerError> {
+    tracing::info!(plan_id = %fire.plan_id, revision = fire.revision, reason, "rule fire not run");
+    plan_run::record_fire_outcome(ledger, fire, &format!("skipped:{reason}"), None)
+}
+
+async fn run_fire(
+    state: &AppState,
+    fire: &rule_trigger::Fire,
+    now: DateTime<Utc>,
+) -> Result<(), LedgerError> {
+    let run_id = plan_run::run_id_for_fire(&fire.plan_id, fire.revision, &fire.occurrence_key);
+    let devices = state.inventory.devices().await;
+    let rooms = state.ha_registry.snapshot().await;
+    let ledger = state.ledger.lock().await;
+    // A run reserved just before a restart already decided this fire.
+    if plan_run::get(&ledger, &state.household_id, &run_id)?.is_some() {
+        return plan_run::record_fire_outcome(&ledger, fire, "run", Some(&run_id));
+    }
+    let Some(ha_config) = state.ha_config.as_ref() else {
+        return skip_fire(&ledger, fire, "ha_not_configured");
+    };
+    if !fire_time(fire).is_some_and(|at| now - at <= chrono::Duration::minutes(FIRE_GRACE_MINUTES))
+    {
+        return skip_fire(&ledger, fire, "missed_window");
+    }
+    let Some((plan, approved_by)) =
+        plan_run::approved(&ledger, &state.household_id, &fire.plan_id, fire.revision)?
+    else {
+        return skip_fire(&ledger, fire, "not_approved");
+    };
+    if !plan_run::approver_active(&ledger, &state.household_id, &approved_by)? {
+        return skip_fire(&ledger, fire, "approver_revoked");
+    }
+    physical_identity::observe(&ledger, &state.household_id, &devices, &rooms)?;
+    let validation_devices =
+        physical_identity::with_physical_aliases(&ledger, &state.household_id, &devices)?;
+    let owner = Actor {
+        actor_type: plan.actor.actor_type.clone(),
+        actor_id: plan.actor.actor_id.clone(),
+    };
+    let order = match rule_plan::validate_approved(
+        &plan,
+        &state.household_id,
+        &owner,
+        Role::Owner,
+        &validation_devices,
+    ) {
+        Ok(order) => order,
+        Err(rejection) => return skip_fire(&ledger, fire, rejection_code(rejection)),
+    };
+    if touches_sensitive(state, &plan, &validation_devices) {
+        return skip_fire(&ledger, fire, "sensitive_device");
+    }
+    let (_, created) = plan_run::start(&ledger, &run_id, &plan)?;
+    plan_run::record_fire_outcome(&ledger, fire, "run", Some(&run_id))?;
+    drop(ledger);
+    if created {
+        // The commands carry the automation, not the owner who approved it;
+        // the run receipt links them to the plan and its revision.
+        let actor = Actor {
+            actor_type: ActorType::Automation,
+            actor_id: run_id.clone(),
+        };
+        let receipt = execute_plan(state, ha_config, &run_id, &plan, &order, &actor).await?;
+        tracing::info!(%run_id, plan_id = %fire.plan_id, state = %receipt.state, "rule fire ran");
+    }
+    Ok(())
 }
 
 async fn rule_state_listener(
@@ -2673,7 +3191,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let listener = tokio::net::TcpListener::bind(config.bind_addr).await?;
     tracing::info!(address = %listener.local_addr()?, "Genesis core listening");
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-    let router = app(AppState {
+    let state = AppState {
         inventory,
         read_token: config.read_token,
         write_token: config.write_token,
@@ -2690,9 +3208,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ha_registry,
         behavior_channel,
         central_unit_id: env::var("GENESIS_CENTRAL_UNIT_ID").ok(),
-    });
+    };
+    tokio::spawn(rule_run_executor(state.clone()));
     let router = with_ingress_guard(
-        router,
+        app(state),
         env::var("GENESIS_INGRESS_ONLY").ok().as_deref() == Some("true"),
     );
     axum::serve(
@@ -4270,6 +4789,538 @@ mod tests {
                 .len(),
             1
         );
+    }
+
+    /// What the fake Home Assistant does with the next `call_service`.
+    #[derive(Clone)]
+    enum FakeCall {
+        Confirm,
+        Reject,
+        /// Someone flips this entity off and on again (same value, new HA
+        /// context) before HA refuses the call.
+        RejectAfterForeignChange(&'static str),
+    }
+
+    /// A Home Assistant WebSocket that keeps entity states with their last
+    /// context, answers `get_states`, and applies scripted `call_service`s.
+    #[derive(Clone)]
+    struct FakeHa {
+        states: Arc<std::sync::Mutex<BTreeMap<String, (bool, String)>>>,
+        script: Arc<std::sync::Mutex<std::collections::VecDeque<FakeCall>>>,
+        /// Connections to close right away: a command on them never leaves Genesis.
+        drop_connections: Arc<std::sync::Mutex<usize>>,
+        calls: Arc<std::sync::Mutex<Vec<(String, bool)>>>,
+    }
+
+    impl FakeHa {
+        async fn start(states: &[(&str, bool)]) -> (Self, HaConfig) {
+            let fake = FakeHa {
+                states: Arc::new(std::sync::Mutex::new(
+                    states
+                        .iter()
+                        .map(|(entity, on)| ((*entity).to_owned(), (*on, "ctx-initial".to_owned())))
+                        .collect(),
+                )),
+                script: Arc::default(),
+                drop_connections: Arc::default(),
+                calls: Arc::default(),
+            };
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = fake.clone();
+            tokio::spawn(async move {
+                let mut serial = 0;
+                while let Ok((stream, _)) = listener.accept().await {
+                    {
+                        let mut drops = server.drop_connections.lock().unwrap();
+                        if *drops > 0 {
+                            *drops -= 1;
+                            drop(stream);
+                            continue;
+                        }
+                    }
+                    serial += 1;
+                    tokio::spawn(server.clone().serve(stream, serial));
+                }
+            });
+            (
+                fake,
+                HaConfig {
+                    websocket_url: format!("ws://{address}/api/websocket"),
+                    token: "test-token".into(),
+                },
+            )
+        }
+
+        async fn serve(self, stream: tokio::net::TcpStream, serial: usize) {
+            let mut socket = accept_async(stream).await.unwrap();
+            let text = |value: Value| Message::Text(value.to_string().into());
+            socket
+                .send(text(serde_json::json!({"type":"auth_required"})))
+                .await
+                .unwrap();
+            socket.next().await.unwrap().unwrap();
+            socket
+                .send(text(serde_json::json!({"type":"auth_ok"})))
+                .await
+                .unwrap();
+            while let Some(Ok(frame)) = socket.next().await {
+                let Ok(message) = serde_json::from_str::<Value>(frame.to_text().unwrap_or(""))
+                else {
+                    continue;
+                };
+                match message["type"].as_str() {
+                    Some("subscribe_events") => {
+                        let reply =
+                            serde_json::json!({"id":message["id"],"type":"result","success":true});
+                        if socket.send(text(reply)).await.is_err() {
+                            return;
+                        }
+                    }
+                    Some("get_states") => {
+                        let states: Vec<Value> = self
+                            .states
+                            .lock()
+                            .unwrap()
+                            .iter()
+                            .map(|(entity, (on, context))| {
+                                serde_json::json!({
+                                    "entity_id": entity,
+                                    "state": if *on { "on" } else { "off" },
+                                    "context": {"id": context}
+                                })
+                            })
+                            .collect();
+                        let reply = serde_json::json!({"id":message["id"],"type":"result","success":true,"result":states});
+                        if socket.send(text(reply)).await.is_err() {
+                            return;
+                        }
+                    }
+                    Some("call_service") => {
+                        let entity = message["target"]["entity_id"].as_str().unwrap().to_owned();
+                        let on = message["service"] == "turn_on";
+                        self.calls.lock().unwrap().push((entity.clone(), on));
+                        let reply = self
+                            .script
+                            .lock()
+                            .unwrap()
+                            .pop_front()
+                            .unwrap_or(FakeCall::Confirm);
+                        match reply {
+                            FakeCall::Reject | FakeCall::RejectAfterForeignChange(_) => {
+                                if let FakeCall::RejectAfterForeignChange(other) = reply {
+                                    if let Some(state) = self.states.lock().unwrap().get_mut(other)
+                                    {
+                                        state.1 = "ctx-wall-switch".to_owned();
+                                    }
+                                }
+                                let reply =
+                                    serde_json::json!({"id":2,"type":"result","success":false});
+                                let _ = socket.send(text(reply)).await;
+                                return;
+                            }
+                            FakeCall::Confirm => {
+                                let context = format!("ctx-{serial}");
+                                self.states
+                                    .lock()
+                                    .unwrap()
+                                    .insert(entity.clone(), (on, context.clone()));
+                                let result = serde_json::json!({"id":2,"type":"result","success":true,"result":{"context":{"id":context}}});
+                                let event = serde_json::json!({"id":1,"type":"event","event":{
+                                    "context":{"id":context},
+                                    "data":{"entity_id":entity,"new_state":{"state":if on {"on"} else {"off"},"context":{"id":context}}}
+                                }});
+                                if socket.send(text(result)).await.is_err()
+                                    || socket.send(text(event)).await.is_err()
+                                {
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        fn power(&self, entity: &str) -> bool {
+            self.states.lock().unwrap()[entity].0
+        }
+    }
+
+    fn two_step_plan(run_id: &str, second_on_failure: &str) -> String {
+        serde_json::json!({
+            "run_id": run_id, "plan": {
+                "schema_version":"1.0", "kind":"rule_plan", "household_id":"pilot-home",
+                "plan_id":"plan:evening", "revision":1,
+                "actor":{"actor_type":"user","actor_id":"pilot-owner"},
+                "trigger":{"type":"manual"}, "conditions":[],
+                "steps":[
+                    {"step_id":"step:first","device_id":"ha:light.living","capability_id":"power",
+                     "operation":"set","value":false,"depends_on":[],"required_role":"member",
+                     "requires_confirmation":false,"on_failure":"stop"},
+                    {"step_id":"step:second","device_id":"ha:light.other","capability_id":"power",
+                     "operation":"set","value":false,"depends_on":["step:first"],"required_role":"member",
+                     "requires_confirmation":false,"on_failure":second_on_failure}
+                ]
+            }
+        })
+        .to_string()
+    }
+
+    async fn plan_state(states: &[(&str, bool)]) -> (AppState, FakeHa) {
+        let (fake, config) = FakeHa::start(states).await;
+        let mut state = test_state(None);
+        state.write_token = Some("o".repeat(32));
+        state.member_token = Some("m".repeat(32));
+        state.inventory = Inventory::with(vec![
+            pilot_light("ha:light.living", "Light"),
+            pilot_light("ha:light.other", "Other"),
+        ]);
+        state.ha_config = Some(config);
+        (state, fake)
+    }
+
+    #[tokio::test]
+    async fn a_command_that_never_left_genesis_is_retried_as_a_new_command() {
+        let (state, fake) = plan_state(&[("light.living", true), ("light.other", true)]).await;
+        *fake.drop_connections.lock().unwrap() = 1;
+        let (status, receipt) = call(
+            state.clone(),
+            "POST",
+            "/v1/plans/run",
+            Some(&"o".repeat(32)),
+            Some(two_step_plan("run:retry", "stop")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(receipt["state"], "completed");
+        assert_eq!(receipt["steps"][0]["outcome"], "device_confirmed");
+        let actions = receipt["actions"].as_array().unwrap();
+        assert_eq!(actions.len(), 1);
+        assert_eq!(actions[0]["kind"], "retry");
+        assert_eq!(actions[0]["outcome"], "device_confirmed");
+        assert_eq!(actions[0]["command_id"], receipt["steps"][0]["command_id"]);
+        // The first attempt stays in the ledger as provably not sent.
+        let commands = state.ledger.lock().await.recent("pilot-home", 10).unwrap();
+        assert_eq!(commands.len(), 3);
+        assert!(commands
+            .iter()
+            .any(|command| command.reason.as_deref() == Some("ha_unavailable")));
+        assert_eq!(fake.calls.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_refused_command_is_not_retried() {
+        let (state, fake) = plan_state(&[("light.living", true), ("light.other", true)]).await;
+        fake.script.lock().unwrap().push_back(FakeCall::Reject);
+        let (_, receipt) = call(
+            state,
+            "POST",
+            "/v1/plans/run",
+            Some(&"o".repeat(32)),
+            Some(two_step_plan("run:refused", "stop")),
+        )
+        .await;
+        assert_eq!(receipt["state"], "failed");
+        assert!(receipt["actions"].as_array().unwrap().is_empty());
+        assert!(receipt["incidents"].as_array().unwrap().is_empty());
+        assert_eq!(fake.calls.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_failed_step_undoes_earlier_steps_with_fresh_proof() {
+        let (state, fake) = plan_state(&[("light.living", true), ("light.other", true)]).await;
+        fake.script
+            .lock()
+            .unwrap()
+            .extend([FakeCall::Confirm, FakeCall::Reject]);
+        let (_, receipt) = call(
+            state,
+            "POST",
+            "/v1/plans/run",
+            Some(&"o".repeat(32)),
+            Some(two_step_plan("run:undo", "compensate")),
+        )
+        .await;
+        assert_eq!(receipt["state"], "compensated");
+        let actions = receipt["actions"].as_array().unwrap();
+        assert_eq!(actions.len(), 1);
+        assert_eq!(actions[0]["kind"], "compensation");
+        assert_eq!(actions[0]["step_id"], "step:first");
+        assert_eq!(actions[0]["outcome"], "device_confirmed");
+        assert!(receipt["incidents"].as_array().unwrap().is_empty());
+        assert!(fake.power("light.living"));
+        assert_eq!(
+            *fake.calls.lock().unwrap(),
+            [
+                ("light.living".to_owned(), false),
+                ("light.other".to_owned(), false),
+                ("light.living".to_owned(), true)
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_foreign_change_leaves_the_run_unknown_with_a_critical_incident() {
+        let (state, fake) = plan_state(&[("light.living", true), ("light.other", true)]).await;
+        fake.script.lock().unwrap().extend([
+            FakeCall::Confirm,
+            FakeCall::RejectAfterForeignChange("light.living"),
+        ]);
+        let owner = "o".repeat(32);
+        let (_, receipt) = call(
+            state.clone(),
+            "POST",
+            "/v1/plans/run",
+            Some(&owner),
+            Some(two_step_plan("run:foreign", "compensate")),
+        )
+        .await;
+        assert_eq!(receipt["state"], "unknown");
+        assert_eq!(receipt["actions"][0]["kind"], "compensation_skipped");
+        assert_eq!(receipt["actions"][0]["detail"], "foreign_change");
+        assert_eq!(
+            receipt["incidents"][0]["reason"],
+            "compensation_unsafe:foreign_change"
+        );
+        // Nothing was sent to undo someone else's change.
+        assert_eq!(fake.calls.lock().unwrap().len(), 2);
+        assert!(!fake.power("light.living"));
+        let (_, alerts) = call(state.clone(), "GET", "/v1/alerts", Some(&owner), None).await;
+        let incident_id = receipt["incidents"][0]["incident_id"].as_str().unwrap();
+        assert_eq!(alerts["critical"][0]["alert_id"], incident_id);
+        let path = format!("/v1/plans/incidents/{incident_id}/resolve");
+        assert_eq!(
+            call(state.clone(), "POST", &path, Some(&"m".repeat(32)), None)
+                .await
+                .0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            call(state.clone(), "POST", &path, Some(&owner), None)
+                .await
+                .0,
+            StatusCode::NO_CONTENT
+        );
+        let (_, alerts) = call(state.clone(), "GET", "/v1/alerts", Some(&owner), None).await;
+        assert!(alerts["critical"].as_array().unwrap().is_empty());
+        let (_, run) = call(
+            state,
+            "GET",
+            "/v1/plans/runs/run:foreign",
+            Some(&owner),
+            None,
+        )
+        .await;
+        assert_eq!(run["state"], "unknown");
+    }
+
+    fn approved_plan(at: &str, revision: u64, value: bool) -> String {
+        serde_json::json!({
+            "schema_version":"1.0", "kind":"rule_plan", "household_id":"pilot-home",
+            "plan_id":"plan:night", "revision":revision,
+            "actor":{"actor_type":"user","actor_id":"pilot-owner"},
+            "trigger":{"type":"at","at":at}, "conditions":[],
+            "steps":[
+                {"step_id":"step:light","device_id":"ha:light.living","capability_id":"power",
+                 "operation":"set","value":value,"depends_on":[],"required_role":"owner",
+                 "requires_confirmation":false,"on_failure":"stop"}
+            ]
+        })
+        .to_string()
+    }
+
+    #[tokio::test]
+    async fn an_approved_trigger_runs_its_exact_revision_once() {
+        let (state, fake) = plan_state(&[("light.living", true), ("light.other", true)]).await;
+        let owner = "o".repeat(32);
+        let now = Utc::now();
+        let at =
+            (now - chrono::Duration::minutes(1)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let plan = approved_plan(&at, 1, false);
+        assert_eq!(
+            call(
+                state.clone(),
+                "POST",
+                "/v1/plans/approve",
+                Some(&"m".repeat(32)),
+                Some(plan.clone())
+            )
+            .await
+            .0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            call(
+                state.clone(),
+                "POST",
+                "/v1/plans/approve",
+                Some(&owner),
+                Some(plan.clone())
+            )
+            .await
+            .0,
+            StatusCode::CREATED
+        );
+        // Approving again is harmless; changing an approved revision is not.
+        assert_eq!(
+            call(
+                state.clone(),
+                "POST",
+                "/v1/plans/approve",
+                Some(&owner),
+                Some(plan)
+            )
+            .await
+            .0,
+            StatusCode::CREATED
+        );
+        assert_eq!(
+            call(
+                state.clone(),
+                "POST",
+                "/v1/plans/approve",
+                Some(&owner),
+                Some(approved_plan(&at, 1, true))
+            )
+            .await
+            .0,
+            StatusCode::CONFLICT
+        );
+        let manual = approved_plan(&at, 2, false).replace(
+            &format!("{{\"at\":\"{at}\",\"type\":\"at\"}}"),
+            "{\"type\":\"manual\"}",
+        );
+        assert!(manual.contains("manual"));
+        assert_eq!(
+            call(
+                state.clone(),
+                "POST",
+                "/v1/plans/approve",
+                Some(&owner),
+                Some(manual)
+            )
+            .await
+            .0,
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+
+        {
+            let ledger = state.ledger.lock().await;
+            assert_eq!(
+                rule_trigger::due(&ledger, "pilot-home", now).unwrap().len(),
+                1
+            );
+        }
+        assert_eq!(execute_rule_fires(&state, now).await.unwrap(), 1);
+        assert_eq!(execute_rule_fires(&state, now).await.unwrap(), 0);
+        assert_eq!(
+            *fake.calls.lock().unwrap(),
+            [("light.living".to_owned(), false)]
+        );
+        let fire = {
+            let ledger = state.ledger.lock().await;
+            rule_trigger::recent_fires(&ledger, "pilot-home")
+                .unwrap()
+                .remove(0)
+        };
+        let run_id = plan_run::run_id_for_fire("plan:night", 1, &fire.occurrence_key);
+        let (_, run) = call(
+            state.clone(),
+            "GET",
+            &format!("/v1/plans/runs/{run_id}"),
+            Some(&owner),
+            None,
+        )
+        .await;
+        assert_eq!(run["state"], "completed");
+        assert_eq!(run["revision"], 1);
+        let commands = state.ledger.lock().await.recent("pilot-home", 10).unwrap();
+        assert_eq!(commands[0].request.actor.actor_type, ActorType::Automation);
+        assert_eq!(commands[0].request.actor.actor_id, run_id);
+    }
+
+    #[tokio::test]
+    async fn a_fire_reserved_before_a_restart_is_never_run_again() {
+        let (state, fake) = plan_state(&[("light.living", true), ("light.other", true)]).await;
+        let owner = "o".repeat(32);
+        let now = Utc::now();
+        let at =
+            (now - chrono::Duration::minutes(1)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let plan = approved_plan(&at, 1, false);
+        call(
+            state.clone(),
+            "POST",
+            "/v1/plans/approve",
+            Some(&owner),
+            Some(plan.clone()),
+        )
+        .await;
+        {
+            let ledger = state.ledger.lock().await;
+            let fire = rule_trigger::due(&ledger, "pilot-home", now)
+                .unwrap()
+                .remove(0);
+            // The unit stopped after reserving the run, before recording the fire.
+            let run_id = plan_run::run_id_for_fire("plan:night", 1, &fire.occurrence_key);
+            let plan: Plan = serde_json::from_str(&plan).unwrap();
+            plan_run::start(&ledger, &run_id, &plan).unwrap();
+            assert_eq!(plan_run::adopt_interrupted(&ledger).unwrap(), 1);
+        }
+        assert_eq!(execute_rule_fires(&state, now).await.unwrap(), 1);
+        assert_eq!(execute_rule_fires(&state, now).await.unwrap(), 0);
+        assert!(fake.calls.lock().unwrap().is_empty());
+        let (_, alerts) = call(state, "GET", "/v1/alerts", Some(&owner), None).await;
+        assert_eq!(alerts["critical"][0]["reason_code"], "interrupted");
+    }
+
+    #[tokio::test]
+    async fn late_or_unapproved_fires_are_recorded_and_not_run() {
+        let (state, fake) = plan_state(&[("light.living", true), ("light.other", true)]).await;
+        let owner = "o".repeat(32);
+        let now = Utc::now();
+        let late =
+            (now - chrono::Duration::hours(2)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        call(
+            state.clone(),
+            "POST",
+            "/v1/plans/approve",
+            Some(&owner),
+            Some(approved_plan(&late, 1, false)),
+        )
+        .await;
+        let bare = serde_json::json!({
+            "household_id": "pilot-home", "plan_id": "plan:bare", "revision": 1,
+            "trigger": {"type": "at", "at": (now - chrono::Duration::minutes(1)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true)}
+        })
+        .to_string();
+        assert_eq!(
+            call(
+                state.clone(),
+                "POST",
+                "/v1/rule-triggers",
+                Some(&owner),
+                Some(bare)
+            )
+            .await
+            .0,
+            StatusCode::CREATED
+        );
+        let fires = {
+            let ledger = state.ledger.lock().await;
+            rule_trigger::due(&ledger, "pilot-home", now).unwrap()
+        };
+        assert_eq!(fires.len(), 2);
+        assert_eq!(execute_rule_fires(&state, now).await.unwrap(), 2);
+        assert!(fake.calls.lock().unwrap().is_empty());
+        let ledger = state.ledger.lock().await;
+        let mut outcomes: Vec<String> = fires
+            .iter()
+            .map(|fire| plan_run::fire_outcome(&ledger, fire).unwrap().unwrap().0)
+            .collect();
+        outcomes.sort();
+        assert_eq!(outcomes, ["skipped:missed_window", "skipped:not_approved"]);
     }
 
     #[tokio::test]

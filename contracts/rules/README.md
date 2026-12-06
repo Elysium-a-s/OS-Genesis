@@ -22,14 +22,23 @@ dependency order. `POST /v1/plans/run` accepts `{ "run_id": "run:...", "plan": {
 from a controlling member or owner and sends ordered steps through the existing
 HA command path. `GET /v1/plans/runs/{run_id}` returns the durable receipt. A
 run stops unless a step reaches `device_confirmed`; an uncertain result remains
-`unknown` and cannot be retried under the same run ID. The current executor
-accepts only manual triggers, boolean `power` steps and `on_failure: stop`.
-Automated trigger consumption, notifications and compensation remain disabled.
+`unknown` and cannot be retried under the same run ID. The executor accepts
+boolean `power` steps with `on_failure: stop` or `compensate`; `notify` is
+still refused because there is no delivery channel.
+
+ELYSIUM-503 adds the safe parts. A step is retried as a new command (at most
+twice) only when its command provably never reached Home Assistant.
+`compensate` undoes earlier confirmed steps only with a fresh HA readback
+whose context is still the step's own confirmation, a known and different
+prior state, and no later Genesis command to the device. Anything less ends
+the run `unknown` with an incident. An owner approves one exact revision of a
+plan with an `at` or `device_state` trigger via `POST /v1/plans/approve`.
+Each fire then runs that stored revision once under a deterministic run ID,
+or is recorded as skipped with a reason.
 
 `revision` changes when a plan is edited. The runtime persists the exact
-revision for each run. Trigger evaluation and scheduling are separate from
-execution; compensation and physical device checks still need ELYSIUM-466
-pilot work. Simulation belongs to ELYSIUM-467.
+revision for each run and each approval. Physical device checks still need
+pilot work on the HA Green. Simulation belongs to ELYSIUM-467.
 
 Validate from the repository root with
 `python3 -m unittest discover -s contracts/tests -v` after installing

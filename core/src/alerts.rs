@@ -8,6 +8,7 @@ use crate::{
     grant::AccessState,
     ha::{LinkState, LinkStatus},
     ledger::{Ledger, LedgerError},
+    plan_run::Incident as PlanIncident,
 };
 
 pub(crate) const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS alert_preferences (
@@ -60,8 +61,25 @@ pub fn set_suggestions_enabled(
     Ok(())
 }
 
-pub fn build(link: &LinkStatus, grants: &[AccessState], proactive: bool) -> AlertFeed {
+pub fn build(
+    link: &LinkStatus,
+    grants: &[AccessState],
+    plan_incidents: &[PlanIncident],
+    proactive: bool,
+) -> AlertFeed {
     let mut critical = Vec::new();
+    // A plan run without proof of the final state, or with an undo it could
+    // not prove safe, is as urgent as an uncertain relock.
+    for incident in plan_incidents {
+        critical.push(Alert {
+            alert_id: incident.incident_id.clone(),
+            severity: "critical",
+            reason_code: incident.reason.clone(),
+            since: incident.at.clone(),
+            decision_id: None,
+            message: "A plan run ended without proof of the device state.",
+        });
+    }
     for state in grants {
         for incident in &state.open_incidents {
             critical.push(Alert {
@@ -145,8 +163,8 @@ mod tests {
                 resolved_at: None,
             }],
         };
-        let first = build(&link(), &[state.clone()], true);
-        let repeated = build(&link(), &[state], false);
+        let first = build(&link(), &[state.clone()], &[], true);
+        let repeated = build(&link(), &[state], &[], false);
         assert_eq!(first.noncritical.len(), 1);
         assert_eq!(
             first.noncritical[0].alert_id,
@@ -155,5 +173,22 @@ mod tests {
         assert_eq!(repeated.critical.len(), 1);
         assert_eq!(repeated.critical[0].reason_code, "relock_uncertain");
         assert!(repeated.suggestions.is_empty());
+    }
+
+    #[test]
+    fn an_uncertain_plan_run_is_a_critical_alert() {
+        let incident = PlanIncident {
+            incident_id: "plan_run_uncertain:run:one".into(),
+            run_id: "run:one".into(),
+            reason: "compensation_unsafe:foreign_change".into(),
+            at: "2026-12-06T10:00:00Z".into(),
+        };
+        let feed = build(&link(), &[], &[incident], true);
+        assert_eq!(feed.critical.len(), 1);
+        assert_eq!(feed.critical[0].alert_id, "plan_run_uncertain:run:one");
+        assert_eq!(
+            feed.critical[0].reason_code,
+            "compensation_unsafe:foreign_change"
+        );
     }
 }
