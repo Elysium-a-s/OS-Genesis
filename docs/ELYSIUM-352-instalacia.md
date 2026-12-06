@@ -88,10 +88,13 @@ Doteraz vydané:
 | `0.1.4` | `sha256:97502fb4…` | ELYSIUM-353–357 a zapnutie zálohy, citlivých zariadení a Behavior kanála v app |
 | `0.1.5` | `sha256:cb9b0e0f…` | ELYSIUM-358–360: hlas v paneli, prevádzkové centrum, verzovaný iOS projekt |
 | `0.1.6` | `sha256:83fd3b0d…` | ELYSIUM-361, 465–468, 470, 471, 473–475, 477, 482, 484, 485 a 503 (bezpečné opakovanie, kompenzácia, schválené triggery) |
+| `0.1.7` | `sha256:d05503b3…` | ELYSIUM-459 (vysvetlenie stavu, časová os), ELYSIUM-458 (náhľad scény, potvrdenie citlivých krokov), ELYSIUM-487 (`withdrawn` len po potvrdení zariadením) |
 
 Digest sa dá doplniť až po publikovaní: obraz vzniká pri pushi do `main`, takže v čase, keď sa `version` zvyšuje, ešte neexistuje. Riadok je preto záznam o tom, čo bolo vydané, nie plán.
 
-Verzia `0.1.6` nesie ten istý obraz ako nemenná značka `sha-0b124f7` (plný digest `sha256:83fd3b0d66076369d83a79ce33f0c124fc4694f42f965f67289d04aa9181eb02`, commit `0b124f76ed58dc26782ff2be4872dececdbdb812`). Obe značky odčítal publikačný beh 47688953143 a obe majú ten istý digest, takže v registri je presne obraz, ktorý prešiel smoke testom. ELYSIUM-459 je v `main` až po `0.1.6`.
+Verzia `0.1.7` nesie ten istý obraz ako nemenná značka `sha-473ba43`: plný digest `sha256:d05503b34f7c7add4e90e58c6b0e92efd31eb1211331357e0a610481b0a503ac`, commit `473ba431709f693d37ea722b41a2d811bb75c55f`, publikačný beh 47696969123.
+
+Verzia `0.1.6` nesie ten istý obraz ako nemenná značka `sha-0b124f7` (plný digest `sha256:83fd3b0d66076369d83a79ce33f0c124fc4694f42f965f67289d04aa9181eb02`, commit `0b124f76ed58dc26782ff2be4872dececdbdb812`). Obe značky odčítal publikačný beh 47688953143 a obe majú ten istý digest, takže v registri je presne obraz, ktorý prešiel smoke testom. ELYSIUM-459 je v `main` až po `0.1.6`; vydaná je v `0.1.7`.
 
 Verzia `0.1.5` nesie ten istý obraz ako nemenná značka `sha-556c43d` (plný digest `sha256:cb9b0e0f3c6bdde0a4ed509d3d17dbad6138f1bee28d6173f7bd80820053c89b`, commit `556c43d6ad972a8db6b387e6c252350d9ec2c73a`). Digest je odčítaný z publikačného behu a overený proti GHCR; pri tom istom dotaze vrátili `0.1.4` a `0.1.3` presne tie digesty, ktoré sú v tabuľke vyššie — to je kontrola, ktorá robí nový riadok overeným, nie iba vierohodným.
 
