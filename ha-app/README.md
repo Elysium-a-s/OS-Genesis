@@ -42,7 +42,7 @@ Verzia `0.1.6` prináša všetko, čo je v `main` po `0.1.5`:
 - Podpora so súhlasom (ELYSIUM-485).
 - Bezpečné opakovanie povelu, kompenzácia a spúšťanie schválených plánov z triggerov (ELYSIUM-503).
 
-Postup fyzického overenia ELYSIUM-503 je v [docs/ELYSIUM-503-overenie.md](../docs/ELYSIUM-503-overenie.md). Audit premenných prostredia znova nenašiel nič tmavé: všetko, čo core číta, `run.sh` nastavuje, okrem `GENESIS_LOG`. Aj táto verzia je po vydaní len stiahnuteľná, nie overená na skutočnom Green.
+Postup fyzického overenia ELYSIUM-503 je v [docs/ELYSIUM-503-overenie.md](../docs/ELYSIUM-503-overenie.md). Audit premenných prostredia znova nenašiel nič tmavé: všetko, čo core číta, `run.sh` nastavuje, okrem `GENESIS_LOG`. Je publikovaná (`sha256:83fd3b0d…`, tá istá ako nemenná `sha-0b124f7`). To znamená, že sa dá stiahnuť, nie že je overená na skutočnom Green.
 
 Pri `0.1.5` som znova prešiel, čo core číta z prostredia a čo mu app nastavuje. Tentoraz nič tmavé nepribudlo: jediná premenná, ktorú `run.sh` nenastavuje, je `GENESIS_LOG` — úroveň logovania s funkčným predvolením, teda ladenie, nie funkcia. Vystavená ako možnosť app nie je a tento release ju nepridáva.
 

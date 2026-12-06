@@ -20,6 +20,7 @@ use genesis_core::{
     adapter_health, alerts, backup,
     behavior_channel::{self, BehaviorChannel, SignedRequest},
     behavior_decision::{BehaviorDecision, Operation},
+    explain,
     grant::{self, AccessState},
     guest_grant,
     ha::{self, HaConfig, Inventory, Link, LinkState, LinkStatus, Registry, RegistrySnapshot},
@@ -250,6 +251,8 @@ fn app(state: AppState) -> Router {
         .route("/health", get(health))
         .route("/v1/me", get(me))
         .route("/v1/devices", get(devices))
+        .route("/v1/devices/{device_id}/explanation", get(explain_device))
+        .route("/v1/timeline", get(timeline))
         .route("/v1/inventory", get(inventory))
         .route(
             "/v1/device-identity/proposals",
@@ -2230,6 +2233,90 @@ async fn register_rule_trigger(
     Ok(StatusCode::CREATED)
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TimelineQuery {
+    device_id: Option<String>,
+    limit: Option<usize>,
+}
+
+/// The device as the request names it (endpoint or physical ID), with the
+/// physical ID it belongs to.
+fn explained_target(
+    state: &AppState,
+    ledger: &Ledger,
+    devices: &[ha::Device],
+    rooms: &RegistrySnapshot,
+    device_id: &str,
+) -> Result<(ha::Device, Option<String>), StatusCode> {
+    let identities = physical_identity::observe(ledger, &state.household_id, devices, rooms)
+        .map_err(map_ledger_error)?;
+    let device = physical_identity::resolve(ledger, &state.household_id, device_id, devices)
+        .map_err(map_ledger_error)?
+        .ok_or(StatusCode::NOT_FOUND)?;
+    let physical_id = identities
+        .into_iter()
+        .find(|identity| identity.endpoint_id == device.device_id)
+        .map(|identity| identity.physical_id);
+    Ok((device, physical_id))
+}
+
+/// Why a device is on or off (ELYSIUM-459): the command, rule or person
+/// behind its last change, or an explicit "not known" with the reason.
+async fn explain_device(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(device_id): Path<String>,
+) -> Result<Json<explain::Explanation>, StatusCode> {
+    principal(&headers, &state).await?;
+    let devices = state.inventory.devices().await;
+    let rooms = state.ha_registry.snapshot().await;
+    let ledger = state.ledger.lock().await;
+    let (device, physical_id) = explained_target(&state, &ledger, &devices, &rooms, &device_id)?;
+    explain::explain(
+        &ledger,
+        &state.household_id,
+        &device,
+        physical_id.as_deref(),
+        10,
+    )
+    .map(Json)
+    .map_err(map_ledger_error)
+}
+
+/// What happened in the home, newest first, optionally for one device.
+async fn timeline(
+    State(state): State<AppState>,
+    Query(query): Query<TimelineQuery>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<explain::TimelineEntry>>, StatusCode> {
+    principal(&headers, &state).await?;
+    let link = state.ha_link.status().await;
+    let devices = state.inventory.devices().await;
+    let rooms = state.ha_registry.snapshot().await;
+    let ledger = state.ledger.lock().await;
+    let target = match query.device_id.as_deref() {
+        Some(device_id) => {
+            let (device, physical_id) =
+                explained_target(&state, &ledger, &devices, &rooms, device_id)?;
+            Some((device.device_id, physical_id))
+        }
+        None => None,
+    };
+    explain::timeline(
+        &ledger,
+        &state.household_id,
+        target
+            .as_ref()
+            .map(|(device_id, physical_id)| (device_id.as_str(), physical_id.as_deref())),
+        Some(&link),
+        &devices,
+        query.limit.unwrap_or(explain::TIMELINE_DEFAULT),
+    )
+    .map(Json)
+    .map_err(map_ledger_error)
+}
+
 async fn list_rule_fires(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -3002,6 +3089,27 @@ async fn rule_state_listener(
             origin,
         };
         let now = Utc::now();
+        // Every change is kept for explanations (ELYSIUM-459), whatever its origin.
+        if let Err(error) = explain::record(
+            &ledger,
+            &explain::Observation {
+                household_id: &household_id,
+                device_id: &change.device_id,
+                physical_id: (!recycled).then_some(physical_id).flatten(),
+                old_value: change.old_value,
+                new_value: change.new_value,
+                origin: match origin {
+                    rule_trigger::EventOrigin::GenesisCommand => "genesis_command",
+                    rule_trigger::EventOrigin::External => "external",
+                    rule_trigger::EventOrigin::Unclassified => "unclassified",
+                },
+                initiator: change.initiator,
+                context_id: change.context_id.as_deref(),
+            },
+            now,
+        ) {
+            tracing::warn!(%error, "recording HA state change for explanations failed");
+        }
         if origin == rule_trigger::EventOrigin::External {
             if let Some(context_id) = change.context_id.as_deref() {
                 if !recycled {
@@ -4406,6 +4514,7 @@ mod tests {
                 old_value: Some(false),
                 new_value: true,
                 context_id: Some("ctx:external".into()),
+                initiator: ha::ChangeInitiator::HaUser,
             })
             .await
             .unwrap();
@@ -4416,6 +4525,93 @@ mod tests {
         assert_eq!(fires.len(), 2);
         assert!(fires.iter().any(|fire| fire.plan_id == "plan:physical"));
         assert!(fires.iter().any(|fire| fire.plan_id == "plan:legacy"));
+    }
+
+    #[tokio::test]
+    async fn the_owner_can_ask_why_a_light_is_on() {
+        let owner = "o".repeat(32);
+        let mut state = test_state(None);
+        state.write_token = Some(owner.clone());
+        state.inventory = Inventory::with(vec![pilot_light("ha:light.hall", "Hall")]);
+        let (status, _) = call(
+            state.clone(),
+            "GET",
+            "/v1/devices/ha:light.hall/explanation",
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let (status, before) = call(
+            state.clone(),
+            "GET",
+            "/v1/devices/ha:light.hall/explanation",
+            Some(&owner),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(before["cause"]["kind"], "unknown");
+        assert_eq!(before["cause"]["reason"], "no_recorded_change");
+
+        let (sender, receiver) = mpsc::channel(1);
+        let listener = tokio::spawn(rule_state_listener(
+            state.ledger.clone(),
+            state.household_id.clone(),
+            state.inventory.clone(),
+            state.ha_registry.clone(),
+            receiver,
+        ));
+        sender
+            .send(ha::HaStateChange {
+                device_id: "ha:light.hall".into(),
+                old_value: Some(false),
+                new_value: true,
+                context_id: Some("ctx:from-the-app".into()),
+                initiator: ha::ChangeInitiator::HaUser,
+            })
+            .await
+            .unwrap();
+        drop(sender);
+        listener.await.unwrap();
+
+        let (_, explanation) = call(
+            state.clone(),
+            "GET",
+            "/v1/devices/ha:light.hall/explanation",
+            Some(&owner),
+            None,
+        )
+        .await;
+        assert_eq!(explanation["cause"]["kind"], "external");
+        assert_eq!(explanation["cause"]["initiator"], "ha_user");
+        assert_eq!(
+            explanation["summary"],
+            "Turned on by a person in Home Assistant (app or dashboard), not by Genesis."
+        );
+        let (status, timeline) = call(
+            state.clone(),
+            "GET",
+            "/v1/timeline?device_id=ha:light.hall&limit=5",
+            Some(&owner),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(timeline[0]["kind"], "state_change");
+        assert_eq!(timeline[0]["status"], "external");
+        assert_eq!(
+            call(
+                state,
+                "GET",
+                "/v1/devices/ha:light.missing/explanation",
+                Some(&owner),
+                None
+            )
+            .await
+            .0,
+            StatusCode::NOT_FOUND
+        );
     }
 
     #[tokio::test]
@@ -4465,6 +4661,7 @@ mod tests {
                 old_value: Some(false),
                 new_value: true,
                 context_id: Some("ctx:external".into()),
+                initiator: ha::ChangeInitiator::HaUser,
             })
             .await
             .unwrap();
