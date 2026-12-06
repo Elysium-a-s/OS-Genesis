@@ -3,6 +3,7 @@ pub mod alerts;
 pub mod backup;
 pub mod behavior_channel;
 pub mod behavior_decision;
+pub mod explain;
 pub mod grant;
 pub mod guest_grant;
 pub mod ha;

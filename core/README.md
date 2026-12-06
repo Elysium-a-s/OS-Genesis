@@ -124,6 +124,34 @@ Povely behu z triggera nesú aktéra `automation` s ID behu.
 
 Fyzické overenie na HA Green (`get_states` context, opakovanie po výpadku HA, vrátenie zariadenia) zatiaľ neprebehlo. Postup je v [docs/ELYSIUM-503-overenie.md](../docs/ELYSIUM-503-overenie.md) a vyžaduje HA app `0.1.6`.
 
+## Prečo je zariadenie zapnuté: vysvetlenie a časová os (ELYSIUM-459)
+
+Každú zmenu `power`, ktorú Home Assistant ohlási, si core uloží do `state_observations` s pôvodom podľa `rule_trigger::classify_origin`:
+- `genesis_command`: HA context je dôkaz vlastného povelu v ledgeri,
+- `external`,
+- `unclassified`: k zariadeniu vtedy existoval neistý povel Genesis.
+
+Uloží sa aj to, kto zmenu podľa HA contextu spustil:
+- `ha_user`: človek cez HA appku alebo dashboard,
+- `ha_automation`: automatizácia alebo skript,
+- `device_or_integration`: samotné zariadenie alebo jeho integrácia,
+- `unknown`: udalosť nemala context.
+
+Ukladá sa len tento druh, nikdy ID používateľa HA. Záznamy staršie ako 30 dní sa mažú, povely v ledgeri ostávajú.
+
+`GET /v1/devices/{device_id}/explanation` (ľubovoľný platný token, endpoint aj fyzické ID) vráti pole `cause` jedného z troch druhov:
+- **`command`**: povel, ktorého potvrdenie zo zariadenia nesie ten istý HA context ako posledná zmena. Obsahuje aktéra a cestu povelu v `via`: `direct`, `voice`, `plan_run`, `rule` (s pravidlom, revíziou a výskytom triggera), `compensation` alebo `timed_access`.
+- **`external`**: zmena mimo Genesis s údajom, kto ju podľa HA spustil.
+- **`unknown`** s dôvodom. Genesis príčinu nikdy nehádá:
+  - `state_unknown`: zariadenie je offline alebo nemá stav,
+  - `no_recorded_change`: od začiatku záznamu sa zariadenie nezmenilo,
+  - `state_not_observed`: posledná videná zmena nesedí s aktuálnym stavom,
+  - `unresolved_command`: zmena prišla počas neistého povelu Genesis, takže to mohol byť ten povel alebo niečo iné.
+
+`summary` je jedna veta pre panel alebo hlas. `recent` je časová os toho zariadenia.
+
+`GET /v1/timeline?device_id=…&limit=…` (predvolene 50, najviac 200) vráti udalosti od najnovšej. Druhy udalostí: zmeny stavu, povely s výsledkom, behy plánov, výskyty triggerov s rozhodnutím a incidenty behov aj časových prístupov. Pri incidente uvádza zasiahnuté zariadenia a odporúčanie (`recommendation`), čo urobiť; vyriešený incident ostane v histórii bez odporúčania. Počas výpadku Home Assistanta pribudne položka `ha_outage` od začiatku výpadku: zariadenia ukazujú posledný známy stav, Genesis nič neposiela a nič neskôr nezopakuje.
+
 ## Simulácia konfliktov pravidiel (ELYSIUM-467)
 
 `POST /v1/plans/simulate` je owner-only náhľad nad lokálne uloženými **externými** HA zmenami stavu. Telo má `household_id`, UTC hranice `from`/`to` a pole najviac 32 v1 `plans`. Pre pravidlá s časovým alebo stavovým triggerom bez podmienok spočíta navrhované boolean `power` kroky. Ak dve pravidlá pri tej istej udalosti navrhujú opačnú hodnotu na tom istom zariadení, odpoveď uvedie príčinu, čas, plán a aktéra na oboch stranách. Simulácia neposiela povely a nemení ledger povelov.

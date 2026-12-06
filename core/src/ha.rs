@@ -132,6 +132,55 @@ pub struct HaStateChange {
     pub old_value: Option<bool>,
     pub new_value: bool,
     pub context_id: Option<String>,
+    pub initiator: ChangeInitiator,
+}
+
+/// Who started a change, as far as the HA context says (ELYSIUM-459). Only
+/// the kind is kept, never the HA user ID.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChangeInitiator {
+    /// `context.user_id`: a person through HA (app, dashboard, API with a user token).
+    HaUser,
+    /// `context.parent_id`: an HA automation or script.
+    HaAutomation,
+    /// A context without either: the device itself or its integration.
+    DeviceOrIntegration,
+    /// The event carried no context.
+    Unknown,
+}
+
+impl ChangeInitiator {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::HaUser => "ha_user",
+            Self::HaAutomation => "ha_automation",
+            Self::DeviceOrIntegration => "device_or_integration",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    pub fn parse(value: &str) -> Self {
+        match value {
+            "ha_user" => Self::HaUser,
+            "ha_automation" => Self::HaAutomation,
+            "device_or_integration" => Self::DeviceOrIntegration,
+            _ => Self::Unknown,
+        }
+    }
+
+    fn from_context(context: &Value) -> Self {
+        let present = |key: &str| context[key].as_str().is_some_and(|value| !value.is_empty());
+        if present("user_id") {
+            Self::HaUser
+        } else if present("parent_id") {
+            Self::HaAutomation
+        } else if present("id") {
+            Self::DeviceOrIntegration
+        } else {
+            Self::Unknown
+        }
+    }
 }
 
 /// Miestnosť domácnosti.
@@ -652,15 +701,18 @@ fn event_change(message: &Value) -> Option<HaStateChange> {
     }
     let new_value = power_value(data.get("new_state")?)?;
     let old_value = data.get("old_state").and_then(power_value);
-    let context_id = message["event"]["context"]["id"]
-        .as_str()
-        .or_else(|| data["new_state"]["context"]["id"].as_str())
-        .map(str::to_owned);
+    let context = if message["event"]["context"]["id"].is_string() {
+        &message["event"]["context"]
+    } else {
+        &data["new_state"]["context"]
+    };
+    let context_id = context["id"].as_str().map(str::to_owned);
     Some(HaStateChange {
         device_id: format!("ha:{entity_id}"),
         old_value,
         new_value,
         context_id,
+        initiator: ChangeInitiator::from_context(context),
     })
 }
 
@@ -812,6 +864,40 @@ mod tests {
         assert_eq!(change.old_value, Some(false));
         assert!(change.new_value);
         assert_eq!(change.context_id.as_deref(), Some("ctx:external"));
+        assert_eq!(change.initiator, ChangeInitiator::DeviceOrIntegration);
+    }
+
+    #[test]
+    fn the_ha_context_says_who_started_a_change_without_keeping_who() {
+        let event = |context: Value| {
+            json!({"event": {"context": context, "data": {
+                "entity_id": "light.living",
+                "old_state": {"state": "off"},
+                "new_state": {"state": "on"}
+            }}})
+        };
+        let initiator = |context: Value| event_change(&event(context)).unwrap().initiator;
+        assert_eq!(
+            initiator(json!({"id": "c1", "user_id": "abc123", "parent_id": null})),
+            ChangeInitiator::HaUser
+        );
+        assert_eq!(
+            initiator(json!({"id": "c2", "user_id": null, "parent_id": "c0"})),
+            ChangeInitiator::HaAutomation
+        );
+        assert_eq!(
+            initiator(json!({"id": "c3", "user_id": null, "parent_id": null})),
+            ChangeInitiator::DeviceOrIntegration
+        );
+        assert_eq!(initiator(json!({})), ChangeInitiator::Unknown);
+        for kind in [
+            ChangeInitiator::HaUser,
+            ChangeInitiator::HaAutomation,
+            ChangeInitiator::DeviceOrIntegration,
+            ChangeInitiator::Unknown,
+        ] {
+            assert_eq!(ChangeInitiator::parse(kind.as_str()), kind);
+        }
     }
 
     #[tokio::test]
