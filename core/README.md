@@ -345,7 +345,9 @@ Odpoveď nesie **aj odmietnutie, aj neistotu**, pretože Behavior si z „prešl
 | `granted` | zariadenie zmenu potvrdilo |
 | `granted_unconfirmed` | prístup je otvorený, potvrdenie zariadením nedorazilo |
 | `not_executed` | povel sa nevykonal, prístup zostáva zavretý |
-| `withdrawn`, `nothing_to_withdraw` | výsledok `revert` rozhodnutia |
+| `withdrawn` | `revert` uzavrel každý otvorený grant s potvrdením, ktoré rozhodnutie vyžadovalo |
+| `withdrawn_unconfirmed` | `revert` sa odoslal, ale aspoň jeden grant ostal `relock_pending` s incidentom `relock_uncertain`. Genesis skúša uzavretie znova v rámci limitu. Behavior nesmie považovať prístup za odobratý ani zmazať pravidlo (ELYSIUM-487). |
+| `nothing_to_withdraw` | na zariadení nie je nič otvorené |
 | `refused` | rozhodnutie sa nevykonalo; `reason_code` a `detail` hovoria prečo |
 
 Snapshot povelu je v odpovedi celý, vrátane `unknown` a `failed`. Vykonané rozhodnutie vracia 200 aj vtedy, keď je výsledok neistý — požiadavka je spracovaná a v ledgeri; neistota je v tele, nie v stave. Odmietnutie je 4xx: 401 podpis, 403 cudzia domácnosť alebo iná jednotka, 409 zatvorené okno alebo nepodporovaná schopnosť, 400 pokazený kontrakt.

@@ -2674,7 +2674,13 @@ enum DecisionOutcome {
     GrantedUnconfirmed,
     /// Povel sa nevykonal. Prístup zostáva zavretý.
     NotExecuted,
+    /// Every grant the revert closed is closed with the confirmation its
+    /// decision required (ELYSIUM-487).
     Withdrawn,
+    /// The revert was sent, but at least one grant is not confirmed closed: it
+    /// stays `relock_pending` with an incident and Genesis keeps retrying within
+    /// its limit. Behavior must not treat the access as removed.
+    WithdrawnUnconfirmed,
     /// `revert` na zariadení, na ktorom Genesis nemá čo zavrieť.
     NothingToWithdraw,
     Refused,
@@ -2871,7 +2877,10 @@ async fn behavior_decision(
         .ok()
         .flatten();
     let outcome = match (&decision.operation, command.as_ref().map(|c| &c.status)) {
-        (Operation::Revert, _) => DecisionOutcome::Withdrawn,
+        (Operation::Revert, _) if grants.iter().all(|grant| !grant.state.is_open()) => {
+            DecisionOutcome::Withdrawn
+        }
+        (Operation::Revert, _) => DecisionOutcome::WithdrawnUnconfirmed,
         (Operation::Apply, Some(Status::DeviceConfirmed)) => DecisionOutcome::Granted,
         (Operation::Apply, Some(Status::Failed)) => DecisionOutcome::NotExecuted,
         // `provider_confirmed`, `unknown`, aj povel, ktorý sa ešte nepohol: nikto
@@ -6858,6 +6867,66 @@ mod tests {
         assert_eq!(again["command"]["status"], "device_confirmed");
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         server.abort();
+    }
+
+    fn revert_body(from: &str, until: &str) -> String {
+        let mut body: Value =
+            serde_json::from_str(&decision_body("pilot-home", from, until, "revert")).unwrap();
+        body["decision_id"] = Value::String("7a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d".into());
+        body["requested_value"] = Value::Bool(false);
+        body["reason_code"] = Value::String("goal_deleted".into());
+        body["idempotency_key"] = Value::String("behavior:revert-7a1b".into());
+        body.to_string()
+    }
+
+    #[tokio::test]
+    async fn a_revert_is_withdrawn_only_when_the_device_confirms_it() {
+        let (fake, ha_config) = FakeHa::start(&[("light.living", false)]).await;
+        let mut state = behavior_state();
+        state.ha_config = Some(ha_config);
+        state.inventory = Inventory::with(vec![living_room_light()]);
+        let channel =
+            BehaviorChannel::new("behavior-1".to_owned(), BEHAVIOR_SECRET.to_owned()).unwrap();
+        let (from, until) = open_window();
+        let apply = decision_body("pilot-home", &from, &until, "apply");
+        let (_, granted) = post_decision(state.clone(), &apply, Some(&channel)).await;
+        assert_eq!(granted["outcome"], "granted");
+        assert!(fake.power("light.living"));
+
+        let (status, receipt) =
+            post_decision(state.clone(), &revert_body(&from, &until), Some(&channel)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(receipt["outcome"], "withdrawn");
+        assert_eq!(receipt["access"]["grant"]["state"], "relocked");
+        assert!(!fake.power("light.living"));
+    }
+
+    #[tokio::test]
+    async fn an_unconfirmed_revert_is_not_reported_as_withdrawn() {
+        let (fake, ha_config) = FakeHa::start(&[("light.living", false)]).await;
+        let mut state = behavior_state();
+        state.ha_config = Some(ha_config);
+        state.inventory = Inventory::with(vec![living_room_light()]);
+        let channel =
+            BehaviorChannel::new("behavior-1".to_owned(), BEHAVIOR_SECRET.to_owned()).unwrap();
+        let (from, until) = open_window();
+        let apply = decision_body("pilot-home", &from, &until, "apply");
+        post_decision(state.clone(), &apply, Some(&channel)).await;
+        // Home Assistant is down while Behavior tears the goal down.
+        *fake.drop_connections.lock().unwrap() = 1;
+        let (status, receipt) =
+            post_decision(state.clone(), &revert_body(&from, &until), Some(&channel)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(receipt["outcome"], "withdrawn_unconfirmed");
+        assert_eq!(receipt["access"]["grant"]["state"], "relock_pending");
+        assert_eq!(
+            receipt["access"]["open_incidents"][0]["kind"],
+            "relock_uncertain"
+        );
+        // The access is still open in the world and visible as critical.
+        assert!(fake.power("light.living"));
+        let (_, alerts) = call(state, "GET", "/v1/alerts", Some(&"r".repeat(32)), None).await;
+        assert_eq!(alerts["critical"][0]["reason_code"], "relock_uncertain");
     }
 
     #[tokio::test]
