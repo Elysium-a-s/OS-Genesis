@@ -36,6 +36,14 @@ plan with an `at` or `device_state` trigger via `POST /v1/plans/approve`.
 Each fire then runs that stored revision once under a deterministic run ID,
 or is recorded as skipped with a reason.
 
+ELYSIUM-458 adds `POST /v1/plans/preview`. It shows a manual plan's steps in run order, with:
+- current and target state, and whether each step changes anything;
+- whether the caller may run each step;
+- warnings: the same device twice, active timed access, open incidents, or an approved rule that reverses a step;
+- the expected outcome.
+
+It sends nothing. A step with `requires_confirmation` or on a sensitive device runs only with a confirmation from that preview. The confirmation is single use, lasts two minutes, and is bound to the caller and to the exact plan document.
+
 `revision` changes when a plan is edited. The runtime persists the exact
 revision for each run and each approval. Physical device checks still need
 pilot work on the HA Green. Simulation belongs to ELYSIUM-467.

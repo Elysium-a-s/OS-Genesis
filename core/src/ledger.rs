@@ -154,6 +154,7 @@ impl Ledger {
         connection.execute_batch(crate::identity::SCHEMA)?;
         connection.execute_batch(crate::rule_trigger::SCHEMA)?;
         connection.execute_batch(crate::plan_run::SCHEMA)?;
+        connection.execute_batch(crate::plan_preview::SCHEMA)?;
         connection.execute_batch(crate::rule_simulation::SCHEMA)?;
         connection.execute_batch(crate::explain::SCHEMA)?;
         connection.execute_batch(crate::alerts::SCHEMA)?;

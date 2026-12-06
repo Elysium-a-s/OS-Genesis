@@ -91,6 +91,22 @@ pub enum Rejection {
     Dependency,
 }
 
+impl Rejection {
+    /// Stable code for receipts, previews and skipped fires.
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Contract => "contract",
+            Self::ForeignHousehold => "foreign_household",
+            Self::Actor => "actor",
+            Self::Role => "role",
+            Self::Confirmation => "confirmation",
+            Self::Capability => "capability",
+            Self::StaleState => "conditions_not_met",
+            Self::Dependency => "dependency",
+        }
+    }
+}
+
 fn valid_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 128
@@ -98,6 +114,12 @@ fn valid_id(id: &str) -> bool {
         && id
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || b"._:-".contains(&byte))
+}
+
+/// Whether a caller with `actual` may run a step that requires `required`.
+/// A guest never runs a plan step.
+pub fn role_permits(actual: Role, required: Role) -> bool {
+    actual != Role::Guest && role_allows(actual, required)
 }
 
 fn role_allows(actual: Role, required: Role) -> bool {
@@ -134,6 +156,18 @@ pub fn validate(
     validate_with(plan, household_id, caller, role, devices, Mode::Manual)
 }
 
+/// A manual run the caller confirmed after a preview (ELYSIUM-458): steps
+/// marked `requires_confirmation` are allowed; every other check is the same.
+pub fn validate_confirmed(
+    plan: &Plan,
+    household_id: &str,
+    caller: &Actor,
+    role: Role,
+    devices: &[Device],
+) -> Result<Vec<usize>, Rejection> {
+    validate_with(plan, household_id, caller, role, devices, Mode::Confirmed)
+}
+
 /// An owner-approved plan may carry a time or device-state trigger
 /// (ELYSIUM-503). This is the check when a fire runs it: conditions are
 /// evaluated against the live state, exactly as for a manual run.
@@ -163,6 +197,7 @@ pub fn validate_for_approval(
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum Mode {
     Manual,
+    Confirmed,
     Approval,
     Fire,
 }
@@ -175,7 +210,7 @@ fn validate_with(
     devices: &[Device],
     mode: Mode,
 ) -> Result<Vec<usize>, Rejection> {
-    let triggered = mode != Mode::Manual;
+    let triggered = matches!(mode, Mode::Approval | Mode::Fire);
     if plan.schema_version != "1.0"
         || plan.kind != "rule_plan"
         || !valid_id(&plan.household_id)
@@ -239,7 +274,7 @@ fn validate_with(
         if !role_allows(role, step.required_role) || role == Role::Guest {
             return Err(Rejection::Role);
         }
-        if step.requires_confirmation {
+        if step.requires_confirmation && mode != Mode::Confirmed {
             return Err(Rejection::Confirmation);
         }
         // `notify` has no delivery channel yet; `compensate` undoes earlier
@@ -364,6 +399,16 @@ mod tests {
                 &[light("device:living-light")]
             ),
             Err(Rejection::Confirmation)
+        );
+        assert_eq!(
+            validate_confirmed(
+                &plan,
+                "home:demo",
+                &actor(),
+                Role::Member,
+                &[light("device:living-light")]
+            ),
+            Ok(vec![0])
         );
         plan.steps[0].requires_confirmation = false;
         assert_eq!(
