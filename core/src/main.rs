@@ -977,10 +977,7 @@ async fn run_manual_plan(
     if needs_confirmation && input.confirmation_id.is_none() {
         return Err(StatusCode::UNPROCESSABLE_ENTITY);
     }
-    let ha_config = state
-        .ha_config
-        .as_ref()
-        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    let ha_config = state.ha_config.as_ref();
     if needs_confirmation {
         let digest = plan_preview::digest(&input.plan).map_err(map_ledger_error)?;
         let confirmed = plan_preview::consume_confirmation(
@@ -1132,7 +1129,7 @@ const PLAN_RETRY_BACKOFF: Duration = if cfg!(test) {
 /// order, each only when `plan_exec::compensation` proves it safe.
 async fn execute_plan(
     state: &AppState,
-    ha_config: &HaConfig,
+    ha_config: Option<&HaConfig>,
     run_id: &str,
     plan: &Plan,
     order: &[usize],
@@ -1152,7 +1149,7 @@ async fn execute_plan(
 
 async fn execute_steps(
     state: &AppState,
-    ha_config: &HaConfig,
+    ha_config: Option<&HaConfig>,
     run_id: &str,
     plan: &Plan,
     order: &[usize],
@@ -1260,7 +1257,7 @@ struct PlanCommand<'a> {
 /// and whether it provably never left Genesis, so a new command may follow.
 async fn send_plan_command(
     state: &AppState,
-    ha_config: &HaConfig,
+    ha_config: Option<&HaConfig>,
     ledger: &mut Ledger,
     command: PlanCommand<'_>,
 ) -> Result<(Status, bool), LedgerError> {
@@ -1274,7 +1271,7 @@ async fn send_plan_command(
         idempotency_key: format!("plan:{}:{}", command.purpose, Uuid::new_v4()),
         correlation_id: command.run_id.to_owned(),
     };
-    match ha_command::run_power_command(Some(ha_config), &state.inventory, ledger, request).await {
+    match ha_command::run_power_command(ha_config, &state.inventory, ledger, request).await {
         Ok(snapshot) => {
             let retry = plan_exec::retry_safe(&snapshot);
             Ok((snapshot.status, retry))
@@ -1294,7 +1291,7 @@ async fn send_plan_command(
 /// cannot be reached.
 async fn read_power(
     state: &AppState,
-    ha_config: &HaConfig,
+    ha_config: Option<&HaConfig>,
     // `&mut`, not `&`: a shared ledger reference held across an await would
     // make the future `!Send`.
     ledger: &mut Ledger,
@@ -1305,6 +1302,11 @@ async fn read_power(
     else {
         return Ok(None);
     };
+    // Shelly has no HA context ID. A cached inventory value cannot prove a
+    // safe compensation, so leave the prior state unknown for that route.
+    let Some(ha_config) = ha_config.filter(|_| device.provider == "home_assistant") else {
+        return Ok(None);
+    };
     Ok(ha_command::read_back(ha_config, &device.provider_device_ref).await)
 }
 
@@ -1313,7 +1315,7 @@ async fn read_power(
 /// it would be right; the run then ends `unknown` with an incident.
 async fn compensate_step(
     state: &AppState,
-    ha_config: &HaConfig,
+    ha_config: Option<&HaConfig>,
     run_id: &str,
     step: &rule_plan::Step,
     prior: Option<bool>,
@@ -1332,8 +1334,11 @@ async fn compensate_step(
         .and_then(|snapshot| snapshot.evidence)
         .map(|evidence| evidence.reference);
     let live = state.inventory.devices().await;
-    let target = physical_identity::resolve(&ledger, &state.household_id, &step.device_id, &live)?
-        .map(|device| device.provider_device_ref);
+    let target_device =
+        physical_identity::resolve(&ledger, &state.household_id, &step.device_id, &live)?;
+    let target = target_device
+        .as_ref()
+        .map(|device| device.provider_device_ref.clone());
     let mut newer_command = false;
     for later in plan_run::later_commands(&ledger, &state.household_id, &command_id)? {
         let other = physical_identity::resolve(
@@ -1349,9 +1354,11 @@ async fn compensate_step(
             break;
         }
     }
-    let readback = match &target {
-        Some(entity) => ha_command::read_back(ha_config, entity).await,
-        None => None,
+    let readback = match (target_device.as_ref(), ha_config) {
+        (Some(device), Some(ha_config)) if device.provider == "home_assistant" => {
+            ha_command::read_back(ha_config, &device.provider_device_ref).await
+        }
+        _ => None,
     };
     let decision = plan_exec::compensation(
         &plan_exec::CompletedStep {
@@ -4016,9 +4023,6 @@ async fn run_fire(
     if plan_run::get(&ledger, &state.household_id, &run_id)?.is_some() {
         return plan_run::record_fire_outcome(&ledger, fire, "run", Some(&run_id));
     }
-    let Some(ha_config) = state.ha_config.as_ref() else {
-        return skip_fire(&ledger, fire, "ha_not_configured");
-    };
     if !fire_time(fire).is_some_and(|at| now - at <= chrono::Duration::minutes(FIRE_GRACE_MINUTES))
     {
         return skip_fire(&ledger, fire, "missed_window");
@@ -4061,7 +4065,15 @@ async fn run_fire(
             actor_type: ActorType::Automation,
             actor_id: run_id.clone(),
         };
-        let receipt = execute_plan(state, ha_config, &run_id, &plan, &order, &actor).await?;
+        let receipt = execute_plan(
+            state,
+            state.ha_config.as_ref(),
+            &run_id,
+            &plan,
+            &order,
+            &actor,
+        )
+        .await?;
         tracing::info!(%run_id, plan_id = %fire.plan_id, state = %receipt.state, "rule fire ran");
     }
     Ok(())
@@ -8137,6 +8149,77 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::NOT_FOUND);
         assert_eq!(body["error"], "shelly_not_paired");
+    }
+
+    #[tokio::test]
+    async fn a_local_time_rule_runs_on_shelly_without_home_assistant() {
+        let mut state = test_state(None);
+        state.write_token = Some("o".repeat(32));
+        let owner = "o".repeat(32);
+        let (host, sets) = fake_shelly("shellyplus1pm-a8032ab12345").await;
+        let (status, _) = call(
+            state.clone(),
+            "POST",
+            "/v1/adapters/shelly/devices",
+            Some(&owner),
+            Some(serde_json::json!({"host": host}).to_string()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let device_id = "shelly:shellyplus1pm-a8032ab12345:switch:0";
+        for _ in 0..200 {
+            if state.inventory.devices().await.iter().any(|device| {
+                device.device_id == device_id && device.availability == ha::Availability::Online
+            }) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let now = Utc::now();
+        let at =
+            (now - chrono::Duration::minutes(1)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let plan = approved_plan(&at, 1, true).replace("ha:light.living", device_id);
+        assert_eq!(
+            call(
+                state.clone(),
+                "POST",
+                "/v1/plans/approve",
+                Some(&owner),
+                Some(plan)
+            )
+            .await
+            .0,
+            StatusCode::CREATED
+        );
+        assert!(state.ha_config.is_none());
+        {
+            let ledger = state.ledger.lock().await;
+            assert_eq!(
+                rule_trigger::due(&ledger, "pilot-home", now).unwrap().len(),
+                1
+            );
+        }
+        assert_eq!(execute_rule_fires(&state, now).await.unwrap(), 1);
+        assert_eq!(execute_rule_fires(&state, now).await.unwrap(), 0);
+        assert_eq!(*sets.lock().unwrap(), [true]);
+        let fire = {
+            let ledger = state.ledger.lock().await;
+            rule_trigger::recent_fires(&ledger, "pilot-home")
+                .unwrap()
+                .remove(0)
+        };
+        let run_id = plan_run::run_id_for_fire("plan:night", 1, &fire.occurrence_key);
+        let (status, receipt) = call(
+            state,
+            "GET",
+            &format!("/v1/plans/runs/{run_id}"),
+            Some(&owner),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(receipt["state"], "completed");
+        assert_eq!(receipt["steps"][0]["outcome"], "device_confirmed");
     }
 
     /// ELYSIUM-483: audit vydaní vidí iba vlastník a nesie verziu, schému a
