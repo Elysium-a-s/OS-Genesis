@@ -8210,7 +8210,7 @@ mod tests {
         };
         let run_id = plan_run::run_id_for_fire("plan:night", 1, &fire.occurrence_key);
         let (status, receipt) = call(
-            state,
+            state.clone(),
             "GET",
             &format!("/v1/plans/runs/{run_id}"),
             Some(&owner),
@@ -8220,6 +8220,76 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(receipt["state"], "completed");
         assert_eq!(receipt["steps"][0]["outcome"], "device_confirmed");
+
+        // HA may be configured but disconnected. Its link state must not
+        // disable the direct Shelly route or turn an HA failure into success.
+        let mut outage = state.clone();
+        outage.ha_config = Some(HaConfig {
+            websocket_url: "ws://127.0.0.1:1/api/websocket".to_owned(),
+            token: "unused".to_owned(),
+        });
+        outage.ha_link = Link::new(LinkState::Disconnected);
+        let (status, inventory) =
+            call(outage.clone(), "GET", "/v1/inventory", Some(&owner), None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(inventory["home_assistant"]["state"], "disconnected");
+        assert_eq!(inventory["devices"][0]["availability"], "online");
+
+        let later = Utc::now();
+        let at = (later - chrono::Duration::minutes(1))
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let plan = approved_plan(&at, 2, false).replace("ha:light.living", device_id);
+        assert_eq!(
+            call(
+                outage.clone(),
+                "POST",
+                "/v1/plans/approve",
+                Some(&owner),
+                Some(plan)
+            )
+            .await
+            .0,
+            StatusCode::CREATED
+        );
+        {
+            let ledger = outage.ledger.lock().await;
+            assert_eq!(
+                rule_trigger::due(&ledger, "pilot-home", later)
+                    .unwrap()
+                    .len(),
+                1
+            );
+        }
+        assert_eq!(execute_rule_fires(&outage, later).await.unwrap(), 1);
+        assert_eq!(*sets.lock().unwrap(), [true, false]);
+
+        let local = outage
+            .inventory
+            .devices()
+            .await
+            .into_iter()
+            .find(|device| device.device_id == device_id)
+            .unwrap();
+        let ha_light = pilot_light("ha:light.living", "HA light");
+        outage.inventory = Inventory::with(vec![local, ha_light]);
+        let (status, command) = call(
+            outage,
+            "POST",
+            "/v1/commands",
+            Some(&owner),
+            Some(
+                serde_json::json!({
+                    "household_id": "pilot-home", "device_id": "ha:light.living",
+                    "value": false, "idempotency_key": "ha-outage",
+                    "correlation_id": "ha-outage"
+                })
+                .to_string(),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(command["status"], "failed");
+        assert_eq!(command["reason"], "ha_unavailable");
     }
 
     /// ELYSIUM-483: audit vydaní vidí iba vlastník a nesie verziu, schému a
