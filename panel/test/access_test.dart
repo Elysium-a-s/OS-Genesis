@@ -4,6 +4,7 @@ import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:genesis_panel/main.dart';
+import 'package:genesis_panel/personal_view_store.dart';
 import 'package:genesis_panel/token_store.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
@@ -28,6 +29,31 @@ String _inventory() => jsonEncode({
       'household': {'household_id': 'pilot-home', 'name': 'U Kováčov'},
       'areas': const [],
       'devices': const [],
+      'home_assistant': {'state': 'connected', 'rooms_incomplete': false},
+    });
+
+String _inventoryWithRooms() => jsonEncode({
+      'household': {'household_id': 'pilot-home', 'name': 'U Kováčov'},
+      'areas': [
+        {'area_id': 'ha:living', 'name': 'Obývačka', 'device_ids': ['ha:light.living']},
+        {'area_id': 'ha:kitchen', 'name': 'Kuchyňa', 'device_ids': ['ha:light.kitchen']},
+      ],
+      'devices': [
+        for (final (id, name, areaId, areaName) in [
+          ('ha:light.living', 'Svetlo obývačka', 'ha:living', 'Obývačka'),
+          ('ha:light.kitchen', 'Svetlo kuchyňa', 'ha:kitchen', 'Kuchyňa'),
+        ])
+          {
+            'device_id': id,
+            'name': name,
+            'power': true,
+            'availability': 'online',
+            'observed_at': '2026-10-01T09:05:00Z',
+            'writable': true,
+            'area_id': areaId,
+            'area_name': areaName,
+          },
+      ],
       'home_assistant': {'state': 'connected', 'rooms_incomplete': false},
     });
 
@@ -74,6 +100,7 @@ MockClient _unit({
   bool codeStillWorks = true,
   bool tokenWasRevoked = false,
   List<String>? revoked,
+  String? inventoryBody,
 }) =>
     MockClient((request) async {
       seen.add(request);
@@ -123,7 +150,9 @@ MockClient _unit({
             ? _principal('owner', 'pilot-owner')
             : _principal('member', 'ivan'));
       }
-      if (path.endsWith('/v1/inventory')) return _ok(_inventory());
+      if (path.endsWith('/v1/inventory')) {
+        return _ok(inventoryBody ?? _inventory());
+      }
       if (path.endsWith('/v1/voice/audit')) return _ok('[]', 200);
       if (path.endsWith('/v1/access')) return _ok('[]', 200);
       if (path.endsWith('/v1/diagnostics')) return _ok(_diagnostics());
@@ -158,6 +187,92 @@ Future<void> _signIn(WidgetTester tester, String token) async {
 }
 
 void main() {
+  testWidgets('iPhone first pairing shows connection before household controls',
+      (tester) async {
+    tester.view.physicalSize = const Size(375, 812);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    final seen = <http.BaseRequest>[];
+    await tester.pumpWidget(GenesisApp(
+      client: _unit(seen: seen),
+      tokenStore: InMemoryTokenStore(),
+    ));
+    await _settle(tester);
+
+    expect(find.text('Pripoj sa k domácnosti'), findsOneWidget);
+    expect(find.text('Spojenie s Genesis API'), findsOneWidget);
+    expect(find.text('Mám párovací kód'), findsOneWidget);
+    expect(find.text('ZARIADENIA'), findsNothing);
+    expect(find.text('Vydané identity'), findsNothing);
+    expect(tester.takeException(), isNull);
+
+    await tester.enterText(
+      find.widgetWithText(TextField, 'Adresa Genesis API'),
+      'http://green.local:8080',
+    );
+    await tester.enterText(
+      find.widgetWithText(TextField, 'Domácnosť'),
+      'pilot-home',
+    );
+    await tester.enterText(
+      find.widgetWithText(TextField, 'Párovací kód'),
+      _pairingCode,
+    );
+    await _press(tester, find.text('Uplatniť kód'));
+
+    expect(seen.any((request) => request.url.path.endsWith('/v1/pairings/redeem')),
+        isTrue);
+    expect(seen.any((request) => request.url.path.endsWith('/v1/me')), isTrue);
+    expect(seen.any((request) => request.url.path.endsWith('/v1/inventory')),
+        isTrue);
+    expect(find.text('Pripoj sa k domácnosti'), findsNothing);
+    expect(find.text('ZARIADENIA'), findsOneWidget);
+    expect(find.text('U Kováčov'), findsWidgets);
+    expect(find.text('Vydané identity'), findsNothing);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('starting room belongs to the member, not the household',
+      (tester) async {
+    final seen = <http.BaseRequest>[];
+    final personal = InMemoryPersonalViewStore();
+    final tokens = InMemoryTokenStore();
+    await personal.write('pilot-home', 'ivan', 'ha:living');
+    await tokens.write(_memberToken);
+    tester.view.physicalSize = const Size(1200, 2000);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    await tester.pumpWidget(GenesisApp(
+      client: _unit(seen: seen, inventoryBody: _inventoryWithRooms()),
+      tokenStore: tokens,
+      personalViewStore: personal,
+    ));
+    await tester.enterText(
+      find.widgetWithText(TextField, 'Adresa Genesis API'),
+      'http://green.local:8080',
+    );
+    await tester.pump(const Duration(seconds: 15));
+    await _settle(tester);
+
+    expect(find.text('MÔJ PRIESTOR'), findsOneWidget);
+    expect(find.text('Svetlo obývačka'), findsOneWidget);
+    expect(find.text('Svetlo kuchyňa'), findsNothing);
+    expect(await personal.read('pilot-home', 'ivan'), 'ha:living');
+
+    await _press(tester, find.widgetWithText(ChoiceChip, 'Úvodná: Kuchyňa'));
+    expect(await personal.read('pilot-home', 'ivan'), 'ha:kitchen');
+    expect(find.text('Svetlo obývačka'), findsNothing);
+    expect(find.text('Svetlo kuchyňa'), findsOneWidget);
+
+    await _press(tester, find.text('Odhlásiť sa'));
+    await _signIn(tester, _ownerToken);
+    expect(find.text('Svetlo obývačka'), findsOneWidget);
+    expect(find.text('Svetlo kuchyňa'), findsOneWidget);
+    expect(await personal.read('pilot-home', 'pilot-owner'), isNull);
+  });
+
   Future<void> pumpPanel(
     WidgetTester tester,
     MockClient client,

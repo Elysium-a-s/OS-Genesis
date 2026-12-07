@@ -107,6 +107,10 @@ Sekcia **Hlasový povel** posiela prepis na `POST /v1/voice/commands` a potvrdzu
 
 Vlastník vydá párovací kód cez `POST /v1/pairings`, člen ho uplatní cez `POST /v1/pairings/redeem`, vlastník vidí vydané identity na `GET /v1/credentials` a prístup odoberie cez `DELETE /v1/credentials/{id}`. Backend tok je z ELYSIUM-347; panel k nemu dáva rozhranie.
 
+Na iPhone sa pred prihlásením zobrazí krátky postup, adresa jednotky a formulár pre párovací kód. Ovládanie domácnosti sa ukáže až po načítaní identity. Odhlásenie a zmena tokenu vymažú údaje predchádzajúceho člena vrátane rozpísaného hlasového povelu; oneskorené odpovede API starú identitu nevrátia. Automatický objav jednotky zatiaľ nie je súčasťou párovania.
+
+**Môj priestor** dovoľuje vlastníkovi a členovi zvoliť úvodnú miestnosť. Táto preferencia je uložená len na aktuálnom zariadení pod dvojicou domácnosť + aktér, takže výber jedného člena nemení výber iného ani spoločný inventár. Pri zmazanej miestnosti sa panel vráti na celú domácnosť. Hosť osobnú sekciu nevidí.
+
 **Kód aj token sa zobrazia práve raz.** Jednotka si z nich drží len odtlačok, takže ich nevie vydať druhýkrát ani vlastníkovi — a panel to pri zobrazení kódu napíše, aby to nebolo prekvapenie.
 
 **Kód ide v tele požiadavky, nikdy v adrese.** To isté platí pre token: ten je v hlavičke `Authorization`. Testy to tvrdia explicitne — prejdú každú odoslanú požiadavku a overia, že v žiadnej URL kód ani token nie je.

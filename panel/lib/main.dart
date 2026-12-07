@@ -8,6 +8,7 @@ import 'package:flutter/services.dart';
 import 'package:http/http.dart' as http;
 
 import 'genesis_api.dart';
+import 'personal_view_store.dart';
 import 'theme.dart';
 import 'token_store.dart';
 import 'transport.dart';
@@ -31,7 +32,7 @@ String genesisDefaultApiUrl() {
 }
 
 class GenesisApp extends StatelessWidget {
-  const GenesisApp({super.key, this.client, this.tokenStore});
+  const GenesisApp({super.key, this.client, this.tokenStore, this.personalViewStore});
 
   /// Vymeniteľný HTTP klient. Prezentácia neistého výsledku a výpadku Home
   /// Assistanta sa inak nedá otestovať bez skutočnej jednotky, a práve tie dve
@@ -40,6 +41,7 @@ class GenesisApp extends StatelessWidget {
 
   /// Kde žije vydaný token. V testoch v pamäti; inak podľa platformy.
   final GenesisTokenStore? tokenStore;
+  final GenesisPersonalViewStore? personalViewStore;
 
   @override
   Widget build(BuildContext context) => MaterialApp(
@@ -50,7 +52,11 @@ class GenesisApp extends StatelessWidget {
         theme: elysiumTheme(Brightness.light),
         darkTheme: elysiumTheme(Brightness.dark),
         themeMode: ThemeMode.system,
-        home: GenesisHome(client: client, tokenStore: tokenStore),
+        home: GenesisHome(
+          client: client,
+          tokenStore: tokenStore,
+          personalViewStore: personalViewStore,
+        ),
       );
 }
 
@@ -63,10 +69,11 @@ enum ConnectionStatus { checking, online, offline }
 enum AreaScope { whole, area, withoutArea }
 
 class GenesisHome extends StatefulWidget {
-  const GenesisHome({super.key, this.client, this.tokenStore});
+  const GenesisHome({super.key, this.client, this.tokenStore, this.personalViewStore});
 
   final http.Client? client;
   final GenesisTokenStore? tokenStore;
+  final GenesisPersonalViewStore? personalViewStore;
 
   @override
   State<GenesisHome> createState() => _GenesisHomeState();
@@ -79,11 +86,16 @@ class _GenesisHomeState extends State<GenesisHome> {
   late final http.Client _client = widget.client ?? http.Client();
   late final bool _ownsClient = widget.client == null;
   late final GenesisTokenStore _tokenStore = widget.tokenStore ?? SecureTokenStore();
+  late final GenesisPersonalViewStore _personalViewStore =
+      widget.personalViewStore ?? SecurePersonalViewStore();
   Timer? _timer;
   ConnectionStatus _status = ConnectionStatus.checking;
   GenesisInventory? _inventory;
   AreaScope _scope = AreaScope.whole;
   String? _areaId;
+  String? _preferredAreaId;
+  String? _personalViewIdentity;
+  int _selectionGeneration = 0;
   String? _inventoryError;
   List<GenesisMergeProposal> _mergeProposals = [];
   String? _mergeError;
@@ -141,6 +153,12 @@ class _GenesisHomeState extends State<GenesisHome> {
     _identityGeneration++;
     _principal = null;
     _inventory = null;
+    _inventoryError = null;
+    _scope = AreaScope.whole;
+    _areaId = null;
+    _preferredAreaId = null;
+    _personalViewIdentity = null;
+    _selectionGeneration++;
     _mergeProposals = [];
     _mergeError = null;
     _dependencyGraph = null;
@@ -148,6 +166,11 @@ class _GenesisHomeState extends State<GenesisHome> {
     _diagnostics = null;
     _diagnosticsError = null;
     _credentials = [];
+    _accessError = null;
+    _accessNotice = null;
+    _pairingActor.clear();
+    _redeemCode.clear();
+    _redeemHousehold.clear();
     _commands = [];
     _ledgerError = null;
     _grants = [];
@@ -156,12 +179,19 @@ class _GenesisHomeState extends State<GenesisHome> {
     _voiceAudit = [];
     _voiceAuditError = null;
     _voiceError = null;
+    _transcript.clear();
+    _storeTranscript = false;
+    _privacyNotice = null;
     _backups = [];
     _backupsError = null;
     _backupNotice = null;
+    _backupsConfigured = true;
     _issuedCode = null;
     _lastCommand = null;
     _commandMessage = null;
+    _pendingDeviceId = null;
+    _reconciling = null;
+    _reconcileNotice = null;
   }
 
   Future<void> _signOut() async {
@@ -274,6 +304,10 @@ class _GenesisHomeState extends State<GenesisHome> {
           _keepSelectionValid(inventory);
         });
       }
+      if (principal.role == 'owner' || principal.role == 'member') {
+        unawaited(_restorePersonalView(principal, inventory));
+      }
+      if (generation != _identityGeneration) return;
       if (principal.role == 'owner') {
         await _refreshMergeProposals(api);
         if (generation != _identityGeneration) return;
@@ -389,6 +423,53 @@ class _GenesisHomeState extends State<GenesisHome> {
       _scope = AreaScope.whole;
       _areaId = null;
     }
+  }
+
+  Future<void> _restorePersonalView(
+      GenesisPrincipal principal, GenesisInventory inventory) async {
+    final identity = jsonEncode([principal.householdId, principal.actorId]);
+    if (_personalViewIdentity == identity) return;
+    _personalViewIdentity = identity;
+    final generation = _identityGeneration;
+    final selectionGeneration = _selectionGeneration;
+    String? stored;
+    try {
+      stored = await _personalViewStore.read(
+        principal.householdId,
+        principal.actorId,
+      );
+    } catch (_) {
+      // An unavailable local preference store must not hide the household.
+      if (_personalViewIdentity == identity) _personalViewIdentity = null;
+      return;
+    }
+    if (!mounted || generation != _identityGeneration ||
+        _personalViewIdentity != identity) return;
+    if (selectionGeneration != _selectionGeneration) return;
+    final valid = inventory.areas.any((area) => area.areaId == stored);
+    setState(() {
+      _preferredAreaId = valid ? stored : null;
+      if (valid && _scope == AreaScope.whole) {
+        _scope = AreaScope.area;
+        _areaId = stored;
+      }
+    });
+  }
+
+  void _setPreferredArea(String? areaId) {
+    final principal = _principal;
+    if (principal == null) return;
+    setState(() {
+      _preferredAreaId = areaId;
+      _scope = areaId == null ? AreaScope.whole : AreaScope.area;
+      _areaId = areaId;
+      _selectionGeneration++;
+    });
+    unawaited(_personalViewStore.write(
+      principal.householdId,
+      principal.actorId,
+      areaId,
+    ));
   }
 
   /// Zariadenia podľa vybraného rozsahu.
@@ -758,8 +839,16 @@ class _GenesisHomeState extends State<GenesisHome> {
                 ),
               ),
             ),
-          const ElysiumWordmark('GENESIS'),
-          const Spacer(),
+          const Expanded(
+            child: SizedBox(
+              height: 28,
+              child: FittedBox(
+                fit: BoxFit.scaleDown,
+                alignment: Alignment.centerLeft,
+                child: ElysiumWordmark('GENESIS'),
+              ),
+            ),
+          ),
           _statusChip(),
         ],
       ),
@@ -782,25 +871,38 @@ class _GenesisHomeState extends State<GenesisHome> {
                 children: [
                   _hero(),
                   const SizedBox(height: ElysiumLayout.sectionSpacing + 8),
-                  _devicesSection(),
-                  if (_principal?.role == 'owner') ...[
+                  if (_principal == null) ...[
+                    _onboardingSection(),
                     const SizedBox(height: ElysiumLayout.sectionSpacing + 8),
-                    _dependenciesSection(),
+                    _connectionSection(),
+                    const SizedBox(height: ElysiumLayout.sectionSpacing + 8),
+                    _accessSection(),
+                  ] else ...[
+                    if (_principal?.role == 'owner' ||
+                        _principal?.role == 'member') ...[
+                      _personalSection(),
+                      const SizedBox(height: ElysiumLayout.sectionSpacing + 8),
+                    ],
+                    _devicesSection(),
+                    if (_principal?.role == 'owner') ...[
+                      const SizedBox(height: ElysiumLayout.sectionSpacing + 8),
+                      _dependenciesSection(),
+                    ],
+                    const SizedBox(height: ElysiumLayout.sectionSpacing + 8),
+                    _operationsSection(),
+                    const SizedBox(height: ElysiumLayout.sectionSpacing + 8),
+                    _grantsSection(),
+                    const SizedBox(height: ElysiumLayout.sectionSpacing + 8),
+                    _voiceSection(),
+                    const SizedBox(height: ElysiumLayout.sectionSpacing + 8),
+                    _privacySection(),
+                    const SizedBox(height: ElysiumLayout.sectionSpacing + 8),
+                    _accessSection(),
+                    const SizedBox(height: ElysiumLayout.sectionSpacing + 8),
+                    _ledgerSection(),
+                    const SizedBox(height: ElysiumLayout.sectionSpacing + 8),
+                    _connectionSection(),
                   ],
-                  const SizedBox(height: ElysiumLayout.sectionSpacing + 8),
-                  _operationsSection(),
-                  const SizedBox(height: ElysiumLayout.sectionSpacing + 8),
-                  _grantsSection(),
-                  const SizedBox(height: ElysiumLayout.sectionSpacing + 8),
-                  _voiceSection(),
-                  const SizedBox(height: ElysiumLayout.sectionSpacing + 8),
-                  _privacySection(),
-                  const SizedBox(height: ElysiumLayout.sectionSpacing + 8),
-                  _accessSection(),
-                  const SizedBox(height: ElysiumLayout.sectionSpacing + 8),
-                  _ledgerSection(),
-                  const SizedBox(height: ElysiumLayout.sectionSpacing + 8),
-                  _connectionSection(),
                 ],
               ),
             ),
@@ -814,11 +916,13 @@ class _GenesisHomeState extends State<GenesisHome> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        Row(
+        Wrap(
+          spacing: 6,
+          runSpacing: 4,
           children: [
             Text(_householdLabel, style: theme.textTheme.labelMedium),
             if (_principal != null) ...[
-              Text('  ·  ', style: theme.textTheme.labelMedium),
+              Text('·', style: theme.textTheme.labelMedium),
               Text('Rola: ${_principal!.role}', style: theme.textTheme.labelMedium),
             ],
           ],
@@ -832,6 +936,85 @@ class _GenesisHomeState extends State<GenesisHome> {
           decoration: BoxDecoration(
             gradient: colors.goldGradient,
             borderRadius: BorderRadius.circular(999),
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _onboardingSection() {
+    final theme = Theme.of(context);
+    return ElysiumCard(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text('Pripoj sa k domácnosti', style: theme.textTheme.titleLarge),
+          const SizedBox(height: 10),
+          Text(
+            '1. Zadaj adresu Genesis jednotky v sekcii Spojenie. '
+            'Telefón musí byť v rovnakej lokálnej sieti, alebo musíš použiť '
+            'zabezpečenú vzdialenú adresu.',
+            style: theme.textTheme.bodyMedium,
+          ),
+          const SizedBox(height: 8),
+          Text(
+            '2. Vlastník ti vydá jednorazový párovací kód a identifikátor '
+            'domácnosti. Zadaj ich v sekcii Prístup. Po pripojení uvidíš len '
+            'zariadenia a údaje povolené tvojej role.',
+            style: theme.textTheme.bodyMedium,
+          ),
+          if (_inventoryError != null) ...[
+            const SizedBox(height: 12),
+            Text(_inventoryError!, style: theme.textTheme.bodyMedium?.copyWith(
+              color: ElysiumColors.caution,
+            )),
+          ],
+        ],
+      ),
+    );
+  }
+
+  Widget _personalSection() {
+    final theme = Theme.of(context);
+    final principal = _principal!;
+    final areas = _inventory?.areas ?? const <GenesisArea>[];
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        const ElysiumSectionLabel('Môj priestor'),
+        const SizedBox(height: 10),
+        ElysiumCard(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(principal.actorId, style: theme.textTheme.titleLarge),
+              const SizedBox(height: 6),
+              Text('Moja úvodná miestnosť', style: theme.textTheme.bodyMedium),
+              const SizedBox(height: 12),
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                children: [
+                  ChoiceChip(
+                    label: const Text('Úvodná: všetky miestnosti'),
+                    selected: _preferredAreaId == null,
+                    onSelected: (_) => _setPreferredArea(null),
+                  ),
+                  for (final area in areas)
+                    ChoiceChip(
+                      label: Text('Úvodná: ${area.name}'),
+                      selected: _preferredAreaId == area.areaId,
+                      onSelected: (_) => _setPreferredArea(area.areaId),
+                    ),
+                ],
+              ),
+              const SizedBox(height: 10),
+              Text(
+                'Uloží sa len pre tvoju identitu na tomto zariadení. '
+                'Spoločné zariadenia ani ich miestnosti sa nemenia.',
+                style: theme.textTheme.labelMedium,
+              ),
+            ],
           ),
         ),
       ],
@@ -2038,6 +2221,7 @@ class _GenesisHomeState extends State<GenesisHome> {
         setState(() {
           _accessToken.text = issued.token;
           _redeemCode.clear();
+          _redeemHousehold.clear();
           _accessNotice = null;
           _accessError = null;
         });
