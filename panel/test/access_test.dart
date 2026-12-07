@@ -158,6 +158,47 @@ Future<void> _signIn(WidgetTester tester, String token) async {
 }
 
 void main() {
+  testWidgets('iPhone first pairing shows connection before household controls',
+      (tester) async {
+    tester.view.physicalSize = const Size(375, 812);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    final seen = <http.BaseRequest>[];
+    await tester.pumpWidget(GenesisApp(
+      client: _unit(seen: seen),
+      tokenStore: InMemoryTokenStore(),
+    ));
+    await _settle(tester);
+
+    expect(find.text('Pripoj sa k domácnosti'), findsOneWidget);
+    expect(find.text('Spojenie s Genesis API'), findsOneWidget);
+    expect(find.text('Mám párovací kód'), findsOneWidget);
+    expect(find.text('Zariadenia'), findsNothing);
+    expect(find.text('Vydané identity'), findsNothing);
+    expect(tester.takeException(), isNull);
+
+    await tester.enterText(
+      find.widgetWithText(TextField, 'Adresa Genesis API'),
+      'http://green.local:8080',
+    );
+    await tester.enterText(
+      find.widgetWithText(TextField, 'Domácnosť'),
+      'pilot-home',
+    );
+    await tester.enterText(
+      find.widgetWithText(TextField, 'Párovací kód'),
+      _pairingCode,
+    );
+    await _press(tester, find.text('Uplatniť kód'));
+
+    expect(find.text('Pripoj sa k domácnosti'), findsNothing);
+    expect(find.text('Zariadenia'), findsOneWidget);
+    expect(find.text('U Kováčov'), findsWidgets);
+    expect(find.text('Vydané identity'), findsNothing);
+    expect(tester.takeException(), isNull);
+  });
+
   Future<void> pumpPanel(
     WidgetTester tester,
     MockClient client,
