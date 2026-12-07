@@ -391,6 +391,7 @@ fn app(state: AppState) -> Router {
             "/v1/adapters/shelly/devices",
             get(shelly_devices).post(pair_shelly),
         )
+        .route("/v1/adapters/shelly/discovery", get(discover_shelly))
         .route(
             "/v1/adapters/shelly/devices/{shelly_id}",
             axum::routing::delete(unpair_shelly),
@@ -2187,6 +2188,10 @@ fn shelly_refusal(error: shelly::ShellyError) -> (StatusCode, Json<Value>) {
     let (status, code) = match &error {
         ShellyError::InvalidHost => (StatusCode::UNPROCESSABLE_ENTITY, "invalid_host"),
         ShellyError::Unreachable => (StatusCode::SERVICE_UNAVAILABLE, "shelly_unreachable"),
+        ShellyError::DiscoveryUnavailable => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "shelly_discovery_unavailable",
+        ),
         ShellyError::AuthRequired => (StatusCode::CONFLICT, "shelly_auth_required"),
         ShellyError::Unsupported(_) => (StatusCode::UNPROCESSABLE_ENTITY, "shelly_unsupported"),
         ShellyError::Protocol | ShellyError::Refused(_) => {
@@ -2234,6 +2239,22 @@ async fn shelly_devices(
         views.push(shelly_view(&state, item).await);
     }
     Ok(Json(views))
+}
+
+/// A bounded, read-only mDNS browse. Advertisements are untrusted until the
+/// existing pairing flow verifies the selected address over Shelly RPC.
+async fn discover_shelly(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<shelly::DiscoveryCandidate>>, (StatusCode, Json<Value>)> {
+    household_owner(&headers, &state)
+        .await
+        .map_err(|status| (status, Json(Value::Null)))?;
+    let candidates = tokio::task::spawn_blocking(shelly::discover_local)
+        .await
+        .map_err(|_| shelly_refusal(shelly::ShellyError::DiscoveryUnavailable))?
+        .map_err(shelly_refusal)?;
+    Ok(Json(candidates))
 }
 
 /// ELYSIUM-476: spáruje zariadenie Shelly podľa adresy v lokálnej sieti.
@@ -8250,6 +8271,24 @@ mod tests {
 
     /// ELYSIUM-476: zariadenie Shelly sa spáruje a ovláda cez ten istý ledger
     /// povelov **bez Home Assistanta** a výsledok je potvrdený zariadením.
+    #[tokio::test]
+    async fn shelly_discovery_requires_a_household_owner() {
+        let mut state = test_state(None);
+        state.write_token = Some("o".repeat(32));
+        state.member_token = Some("m".repeat(32));
+        let path = "/v1/adapters/shelly/discovery";
+        assert_eq!(
+            call(state.clone(), "GET", path, None, None).await.0,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            call(state, "GET", path, Some(&"m".repeat(32)), None)
+                .await
+                .0,
+            StatusCode::FORBIDDEN
+        );
+    }
+
     #[tokio::test]
     async fn a_shelly_device_pairs_and_takes_commands_without_home_assistant() {
         let mut state = test_state(None);

@@ -22,10 +22,11 @@
 use std::collections::BTreeMap;
 use std::net::IpAddr;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use chrono::{DateTime, SecondsFormat, Utc};
 use futures_util::{SinkExt, StreamExt};
+use mdns_sd::{ResolvedService, ServiceDaemon, ServiceEvent};
 use rusqlite::{params, OptionalExtension};
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -75,6 +76,8 @@ pub enum ShellyError {
     InvalidHost,
     #[error("the device cannot be reached")]
     Unreachable,
+    #[error("local network discovery is unavailable")]
+    DiscoveryUnavailable,
     #[error("the device requires a password")]
     AuthRequired,
     #[error("the device is not supported: {0}")]
@@ -264,6 +267,75 @@ pub async fn probe(host: &str) -> Result<Probe, ShellyError> {
     let status = rpc.call("Shelly.GetStatus", json!({})).await?;
     let _ = rpc.socket.close(None).await;
     Ok(Probe { info, status })
+}
+
+/// A service advertisement is only a pairing suggestion, never proof of a
+/// supported device. `probe` still checks the device over RPC before pairing.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct DiscoveryCandidate {
+    pub host: String,
+    pub service: String,
+}
+
+fn candidates(info: &ResolvedService) -> Vec<DiscoveryCandidate> {
+    if info.ty_domain != "_shelly._tcp.local."
+        || info.fullname.is_empty()
+        || info.fullname.len() > 256
+        || info.port == 0
+    {
+        return Vec::new();
+    }
+    let mut addresses: Vec<_> = info
+        .get_addresses_v4()
+        .into_iter()
+        .filter(|address| local_host(&address.to_string()))
+        .collect();
+    addresses.sort();
+    addresses
+        .into_iter()
+        .map(|address| DiscoveryCandidate {
+            host: if info.port == 80 {
+                address.to_string()
+            } else {
+                format!("{}:{}", address, info.port)
+            },
+            service: info.fullname.clone(),
+        })
+        .collect()
+}
+
+/// Browse only the Gen2+ Shelly service for five seconds. This does not pair,
+/// write to the ledger, or send device commands.
+pub fn discover_local() -> Result<Vec<DiscoveryCandidate>, ShellyError> {
+    let daemon = ServiceDaemon::new().map_err(|_| ShellyError::DiscoveryUnavailable)?;
+    let result = (|| {
+        let receiver = daemon
+            .browse("_shelly._tcp.local.")
+            .map_err(|_| ShellyError::DiscoveryUnavailable)?;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut found_hosts = BTreeMap::new();
+        while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
+            match receiver.recv_timeout(remaining) {
+                Ok(ServiceEvent::ServiceResolved(info)) => {
+                    for found in candidates(&info) {
+                        found_hosts.insert(found.host.clone(), found);
+                        if found_hosts.len() >= 64 {
+                            break;
+                        }
+                    }
+                    if found_hosts.len() >= 64 {
+                        break;
+                    }
+                }
+                Ok(_) => {}
+                Err(mdns_sd::RecvTimeoutError::Timeout) => break,
+                Err(_) => return Err(ShellyError::DiscoveryUnavailable),
+            }
+        }
+        Ok(found_hosts.into_values().collect())
+    })();
+    let _ = daemon.shutdown();
+    result
 }
 
 /// Spárované zariadenie Shelly.
@@ -991,6 +1063,35 @@ mod tests {
     use super::fake::{FakeShelly, SetReply};
     use super::*;
     use crate::ledger::{ActorType, CommandRequest};
+
+    #[test]
+    fn discovery_only_suggests_local_gen2_service_addresses() {
+        use mdns_sd::{ScopedIp, ServiceInfo};
+        use std::collections::HashSet;
+
+        let mut service = ServiceInfo::new(
+            "_shelly._tcp.local.",
+            "Plus Plug",
+            "plus-plug.local.",
+            "192.168.1.40,8.8.8.8",
+            80,
+            &[] as &[(&str, &str)],
+        )
+        .unwrap()
+        .as_resolved_service();
+        assert_eq!(
+            candidates(&service),
+            vec![DiscoveryCandidate {
+                host: "192.168.1.40".to_owned(),
+                service: service.fullname.clone(),
+            }]
+        );
+        service.addresses = HashSet::from([ScopedIp::from("8.8.8.8".parse::<IpAddr>().unwrap())]);
+        assert!(candidates(&service).is_empty());
+        service.addresses = HashSet::from([ScopedIp::from("10.0.0.5".parse::<IpAddr>().unwrap())]);
+        service.ty_domain = "_http._tcp.local.".to_owned();
+        assert!(candidates(&service).is_empty());
+    }
 
     const HOME: &str = "pilot-home";
 
