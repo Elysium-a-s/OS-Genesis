@@ -8229,21 +8229,15 @@ mod tests {
             token: "unused".to_owned(),
         });
         outage.ha_link = Link::new(LinkState::Disconnected);
-        let (status, inventory) = call(
-            outage.clone(),
-            "GET",
-            "/v1/inventory",
-            Some(&owner),
-            None,
-        )
-        .await;
+        let (status, inventory) =
+            call(outage.clone(), "GET", "/v1/inventory", Some(&owner), None).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(inventory["home_assistant"]["state"], "disconnected");
         assert_eq!(inventory["devices"][0]["availability"], "online");
 
         let later = Utc::now();
-        let at =
-            (later - chrono::Duration::minutes(1)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let at = (later - chrono::Duration::minutes(1))
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
         let plan = approved_plan(&at, 2, false).replace("ha:light.living", device_id);
         assert_eq!(
             call(
@@ -8260,7 +8254,9 @@ mod tests {
         {
             let ledger = outage.ledger.lock().await;
             assert_eq!(
-                rule_trigger::due(&ledger, "pilot-home", later).unwrap().len(),
+                rule_trigger::due(&ledger, "pilot-home", later)
+                    .unwrap()
+                    .len(),
                 1
             );
         }
