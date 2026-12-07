@@ -773,8 +773,16 @@ class _GenesisHomeState extends State<GenesisHome> {
                 ),
               ),
             ),
-          const ElysiumWordmark('GENESIS'),
-          const Spacer(),
+          const Expanded(
+            child: SizedBox(
+              height: 28,
+              child: FittedBox(
+                fit: BoxFit.scaleDown,
+                alignment: Alignment.centerLeft,
+                child: ElysiumWordmark('GENESIS'),
+              ),
+            ),
+          ),
           _statusChip(),
         ],
       ),
