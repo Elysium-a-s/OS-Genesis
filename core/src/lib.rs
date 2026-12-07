@@ -25,6 +25,7 @@ pub mod rule_plan;
 pub mod rule_portability;
 pub mod rule_simulation;
 pub mod rule_trigger;
+pub mod shelly;
 pub mod support_access;
 pub mod upgrade;
 pub mod voice;

@@ -264,7 +264,7 @@ pub enum ExecutionError {
 /// ledger a dôkazy sú pre oboch rovnaké. Aktéra určuje volajúci server, nikdy
 /// nie telo požiadavky.
 pub async fn run_power_command(
-    config: &HaConfig,
+    config: Option<&HaConfig>,
     inventory: &Inventory,
     ledger: &mut Ledger,
     request: CommandRequest,
@@ -282,6 +282,19 @@ pub async fn run_power_command(
     if !device.writable || device.availability != Availability::Online {
         return Err(ExecutionError::NotExecutable);
     }
+    // Kam povel pôjde, sa rozhodne pred prijatím do ledgeru: povel, ktorý sa
+    // nemá ako odoslať, sa ani neprijme. Zariadenie Shelly (ELYSIUM-476) ide
+    // priamo, bez HA.
+    let route = if device.provider == crate::shelly::PROVIDER {
+        let (shelly_id, _) =
+            crate::shelly::reference(&device).ok_or(ExecutionError::UnknownDevice)?;
+        let paired = crate::shelly::find(ledger, &request.household_id, shelly_id)
+            .map_err(|_| LedgerError::Invalid("shelly pairing"))?
+            .ok_or(ExecutionError::UnknownDevice)?;
+        Route::Shelly(paired.host)
+    } else {
+        Route::HomeAssistant(config.ok_or(ExecutionError::NotExecutable)?)
+    };
     let desired = request
         .value
         .as_bool()
@@ -293,7 +306,20 @@ pub async fn run_power_command(
     if snapshot.request.command_id != command_id {
         return Ok(snapshot);
     }
-    Ok(execute(config, &device, desired, ledger, &command_id, actor).await?)
+    Ok(match route {
+        Route::Shelly(host) => {
+            crate::shelly::execute(&host, &device, desired, ledger, &command_id, actor).await?
+        }
+        Route::HomeAssistant(config) => {
+            execute(config, &device, desired, ledger, &command_id, actor).await?
+        }
+    })
+}
+
+/// Kam ide povel: do HA alebo priamo do zariadenia Shelly.
+enum Route<'a> {
+    HomeAssistant(&'a HaConfig),
+    Shelly(String),
 }
 
 /// Fresh state of one entity, read from Home Assistant with `get_states` right
