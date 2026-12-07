@@ -59,6 +59,24 @@ je v repozitári, ale presné modely dvoch zariadení a fyzické merania ešte
 chýbajú. Publikovanie obrazu ani inštalácia na HA Green nie sú dôkazom
 fyzického PASS.
 
+Verzia `0.1.9` prináša dve zmeny, ktoré sú v `main` po `0.1.8`:
+
+- ELYSIUM-483: pred migráciou databázy si app sama urobí snímok do
+  `/data/backups` a bez neho migráciu nespustí. Starší binár prevezme novšiu
+  databázu iba vtedy, keď to novšia verzia dovolí (`downgrade_floor`).
+  Poškodenú databázu nahradí voľba `restore_backup`. Zdravú databázu nikdy
+  neprepíše a po obnove zruší spárované prístupy. Audit vydaní je na
+  `GET /v1/system/releases` a app má `backup: cold`.
+- ELYSIUM-501: prvé spárovanie iPhonu s návodom a osobná úvodná miestnosť
+  pre každého člena.
+
+Pri prvom štarte `0.1.9` na databáze z `0.1.8` (schéma 12) vznikne snímok
+`genesis-ledger-pre-update-v12-…` a audit zapíše `first_recorded`. Návrat
+na `0.1.8` je stále cez tento snímok podľa ELYSIUM-352, lebo `0.1.8` hranicu
+návratu nepozná. Do `run.sh` pribudla premenná `GENESIS_RESTORE_BACKUP` (iba
+keď je voľba nastavená) a obraz nastavuje `GENESIS_APP_VERSION`. Publikovanie
+obrazu ani inštalácia na HA Green nie sú dôkazom fyzického PASS.
+
 Pri `0.1.5` som znova prešiel, čo core číta z prostredia a čo mu app nastavuje. Tentoraz nič tmavé nepribudlo: jediná premenná, ktorú `run.sh` nenastavuje, je `GENESIS_LOG` — úroveň logovania s funkčným predvolením, teda ladenie, nie funkcia. Vystavená ako možnosť app nie je a tento release ju nepridáva.
 
 ### Čo bolo v obraze a nedalo sa zapnúť
