@@ -6,11 +6,13 @@
 
 | Rola v pilote | Kandidát a cesta | Presný model / firmvér | Zdroj pravdy | Sieť a závislosti | Bezpečnostná trieda |
 | --- | --- | --- | --- | --- | --- |
-| Jednoduchý povel | Jedna existujúca „Smart Bulb“, Smart Life → Tuya → HA → Genesis | Zistiť zo štítku a aplikácie | Fyzické svetlo + čerstvá HA entita | Wi‑Fi, internet a cloud Tuya; **nie** lokálny adaptér | Nízka; iba zapnutie/vypnutie |
-| Senzor | Vybrať konkrétny senzor s čerstvým stavom v HA | Vybrať model a firmvér | Fyzický podnet + čas zmeny entity | Zapísať protokol, hub a cloudovú závislosť | Podľa použitia; bezpečnostný senzor len na čítanie |
-| Zložitejší stav | Vybrať zariadenie s aspoň dvoma stavmi alebo atribútmi | Vybrať model a firmvér | Stav na zariadení + nezávislé čítanie | Zapísať protokol, hub a cloudovú závislosť | Bez zámkov, brán, kotlov a iných rizikových akcií |
+| Jednoduchý povel | HA zariadenie „Kitchen“, Tuya „Smart Bulb“, Smart Life → Tuya → HA → Genesis | HA uvádza iba „Smart Bulb“; presný model a firmvér zistiť zo štítku a aplikácie | Fyzické svetlo + čerstvá HA entita | Wi‑Fi, internet a cloud Tuya; **nie** lokálny adaptér | Nízka; iba zapnutie/vypnutie |
+| Senzor | HA zariadenie „Kupelka vlhkost a teplota“, Tuya | HA uvádza iba „Temperature and Humidity Sensor“; presný model a firmvér neznámy | Fyzický podnet + čas zmeny teploty a vlhkosti | Cesta Tuya; miestny protokol a cloudovú závislosť ešte overiť | Nízka; iba čítanie |
+| Zložitejší stav | HA zariadenie „LG TV“ cez HomeKit Device | HA uvádza **LG OLED55C12LA**; firmvér zistiť z TV | Obrazovka a zvolený vstup + čerstvý stav v HA | Lokálna HomeKit cesta podľa HA integrácie; overiť pri vypnutom internete | Nízka pre stav a vstup; žiadne bezpečnostné akcie |
 
 Pre každý riadok pred testom doplniť entity ID len do **lokálneho** záznamu. Do Gitu/Jiry neposielať tokeny, sériové čísla ani súkromné údaje. Lokálny protokol pre ELYSIUM-476 vybrať až podľa skutočného modelu a jeho podpory; Tuya cloud sa za natívny lokálny protokol nepovažuje.
+
+**Pozorovanie 2026-12-07:** tieto tri kandidátske zariadenia a ich názvy/modelové polia boli viditeľné v HA inventári. To potvrdzuje evidenciu v HA, nie fyzickú dostupnosť, funkčný povel, firmvér ani natívnu podporu Genesis. Pri senzore HA zobrazil teplotu a vlhkosť; funkčnosť čerstvého readbacku sa ešte netestovala.
 
 ## Scenáre
 
