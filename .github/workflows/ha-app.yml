@@ -108,6 +108,9 @@ jobs:
           test "$(curl --silent --output /dev/null --write-out '%{http_code}' http://127.0.0.1:18765/v1/missing)" = 404
           test "$(curl --silent --output /dev/null --write-out '%{http_code}' http://127.0.0.1:18765/v1/devices)" = 401
           test "$(curl --silent --header 'Authorization: Bearer abcdefghijklmnopqrstuvwxyz012345' http://127.0.0.1:18765/v1/devices)" = "[]"
+          test "$(curl --silent --output /dev/null --write-out '%{http_code}' --header 'Authorization: Bearer abcdefghijklmnopqrstuvwxyz012345' http://127.0.0.1:18765/v1/dependencies)" = 403
+          curl --fail --silent --header 'Authorization: Bearer ABCDEFGHIJKLMNOPQRSTUVWXYZ012345' http://127.0.0.1:18765/v1/dependencies \
+            | jq -e '.complete == false and (.nodes | any(.id == "adapter:home_assistant"))' >/dev/null
           # Záloha je od 0.1.4 zapnutá v app. Dovtedy bol kód v obraze a
           # endpoint odpovedal 503, pretože run.sh GENESIS_BACKUP_DIR nenastavil.
           test "$(curl --silent --output /dev/null --write-out '%{http_code}' --request POST --header 'Authorization: Bearer ABCDEFGHIJKLMNOPQRSTUVWXYZ012345' http://127.0.0.1:18765/v1/backup)" = 201

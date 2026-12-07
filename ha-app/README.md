@@ -49,7 +49,15 @@ Verzia `0.1.7` prináša tri zmeny, ktoré sú v `main` po `0.1.6`:
 - ELYSIUM-458: náhľad scény pred spustením a jednorazové potvrdenie citlivých krokov.
 - ELYSIUM-487: `revert` z Behavior hlási `withdrawn` iba po potvrdení zariadením, inak `withdrawn_unconfirmed` s incidentom.
 
-Backend už pred zmazaním cieľa alebo režimu posiela `revert` (FastAPI-module #435). Kým jednotka nemá `0.1.7`, nepotvrdené uzavretie ešte odpovedá `withdrawn`. Audit premenných prostredia je nezmenený: `run.sh` nastavuje všetko, čo core číta, okrem `GENESIS_LOG`. Ani táto verzia nie je po vydaní overená na skutočnom Green.
+Backend už pred zmazaním cieľa alebo režimu posiela `revert` (FastAPI-module #435). Kým jednotka nemá `0.1.7`, nepotvrdené uzavretie ešte odpovedá `withdrawn`. Audit premenných prostredia je nezmenený: `run.sh` nastavuje všetko, čo core číta, okrem `GENESIS_LOG`. `0.1.7` bola publikovaná (digest `sha256:d05503b3…`, rovnaký ako `sha-473ba43` v publikačnom behu 47696969123), ale nie overená na skutočnom Green.
+
+Verzia `0.1.8` pridáva vlastníkovi graf väzieb domácnosti (ELYSIUM-496):
+fyzické zariadenia, HA endpointy, aktívne schválené pravidlá a roly, so
+zdrojom každej hrany a odhadom dopadu výpadku HA. Pri neúplných dátach
+výslovne ukáže, že odhad nie je úplný. Podkladová pilotná matica ELYSIUM-488
+je v repozitári, ale presné modely dvoch zariadení a fyzické merania ešte
+chýbajú. Publikovanie obrazu ani inštalácia na HA Green nie sú dôkazom
+fyzického PASS.
 
 Pri `0.1.5` som znova prešiel, čo core číta z prostredia a čo mu app nastavuje. Tentoraz nič tmavé nepribudlo: jediná premenná, ktorú `run.sh` nenastavuje, je `GENESIS_LOG` — úroveň logovania s funkčným predvolením, teda ladenie, nie funkcia. Vystavená ako možnosť app nie je a tento release ju nepridáva.
 
