@@ -8195,9 +8195,12 @@ mod tests {
         assert_eq!(execute_rule_fires(&state, now).await.unwrap(), 1);
         assert_eq!(execute_rule_fires(&state, now).await.unwrap(), 0);
         assert_eq!(*sets.lock().unwrap(), [true]);
-        let fire = rule_trigger::recent_fires(&state.ledger.lock().await, "pilot-home")
-            .unwrap()
-            .remove(0);
+        let fire = {
+            let ledger = state.ledger.lock().await;
+            rule_trigger::recent_fires(&ledger, "pilot-home")
+                .unwrap()
+                .remove(0)
+        };
         let run_id = plan_run::run_id_for_fire("plan:night", 1, &fire.occurrence_key);
         let (status, receipt) = call(
             state,
