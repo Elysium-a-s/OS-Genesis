@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/material.dart';
@@ -258,6 +259,56 @@ void main() {
 
     // Uplatniť kód smie každý — to je jediná cesta, ako sa k prístupu dostať.
     expect(find.text('Mám párovací kód'), findsOneWidget);
+  });
+
+  testWidgets('sign out clears the stored token and previous household view',
+      (tester) async {
+    final seen = <http.BaseRequest>[];
+    final store = InMemoryTokenStore();
+    await store.write(_ownerToken);
+    await pumpPanel(tester, _unit(seen: seen), store);
+    await _settle(tester);
+    expect(find.text('Vydané identity'), findsOneWidget);
+
+    await _press(tester, find.text('Odhlásiť sa'));
+    expect(await store.read(), isNull);
+    expect(find.text('Vydané identity'), findsNothing);
+    expect(find.text('U Kováčov'), findsNothing);
+    expect(find.textContaining('Odhlásené', findRichText: true), findsOneWidget);
+
+    final requestsAfterSignOut = seen.length;
+    await tester.pump(const Duration(seconds: 15));
+    await _settle(tester);
+    expect(seen.skip(requestsAfterSignOut).where((request) =>
+        request.headers.containsKey('Authorization')), isEmpty);
+  });
+
+  testWidgets('late inventory reply cannot restore a signed-out identity',
+      (tester) async {
+    final pendingInventory = Completer<http.Response>();
+    final store = InMemoryTokenStore();
+    final client = MockClient((request) async {
+      if (request.url.path.endsWith('/health')) return _ok('{"status":"ok"}');
+      if (request.url.path.endsWith('/v1/me')) {
+        return _ok(_principal('owner', 'pilot-owner'));
+      }
+      if (request.url.path.endsWith('/v1/inventory')) {
+        return pendingInventory.future;
+      }
+      return _ok('[]');
+    });
+    await pumpPanel(tester, client, store);
+    await tester.enterText(
+      find.widgetWithText(TextField, 'Prístupový token'), _ownerToken);
+    await tester.pump(const Duration(seconds: 15));
+    await _settle(tester);
+    await _press(tester, find.text('Odhlásiť sa'));
+    pendingInventory.complete(_ok(_inventory()));
+    await _settle(tester);
+
+    expect(await store.read(), isNull);
+    expect(find.text('U Kováčov'), findsNothing);
+    expect(find.text('Vydané identity'), findsNothing);
   });
 
   testWidgets('a code that no longer works leaves the panel without a token',
