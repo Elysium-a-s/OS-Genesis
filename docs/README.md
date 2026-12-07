@@ -14,6 +14,7 @@ Sem patria potvrdené rozhodnutia architektúry, postup nasadenia, prevádzka a 
 
 - [ELYSIUM-348 — záloha, aktualizácia a obnova](ELYSIUM-348-obnova.md): postup pre prevádzkovateľa, čo Genesis po reštarte urobí sám, a čo nie je odmerané.
 - [ELYSIUM-352 — inštalácia, aktualizácia a rollback HA app](ELYSIUM-352-instalacia.md): zvolená distribučná cesta, prečo Supervisor novú verziu nevidí hneď, a prečo rollback potrebuje zálohu spravenú pred aktualizáciou.
+- [ELYSIUM-481 — migrácia z Home Assistanta](ELYSIUM-481-migracia.md): náhľad, ktorý nič nemení. Čo Genesis z HA vie ovládať, duplicitné koncové body a ktoré automatizácie sa dajú presne preložiť na pravidlá, s dôvodom pri každej, ktorá nie.
 - [ELYSIUM-497 — energetický plán](ELYSIUM-497-energia.md): meranie spotreby a jeho neistota, tarifa a náhľad plánu, schválenie, denné vykonanie cez ledger povelov a vyhodnotenie úspory pred schválením a po ňom.
 - [ELYSIUM-483 — aktualizácia, návrat a obnova identity](ELYSIUM-483-aktualizacia.md): snímok pred migráciou, hranica návratu, obnova poškodenej databázy s bezpečným novým párovaním, audit vydaní a čo z podpisu balíka ešte chýba.
 
