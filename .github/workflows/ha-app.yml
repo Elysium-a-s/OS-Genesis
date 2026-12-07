@@ -102,6 +102,8 @@ jobs:
             sleep 2
           done
           curl --fail --silent http://127.0.0.1:18765/health
+          # Jednotka hlási verziu app z config.yaml, nie verziu crate.
+          curl --fail --silent http://127.0.0.1:18765/health | jq -e --arg v '${{ steps.app.outputs.version }}' '.version == $v' >/dev/null
           curl --fail --silent http://127.0.0.1:18765/ | grep -q flutter_bootstrap.js
           curl --fail --silent -H 'X-Ingress-Path: /api/hassio_ingress/pilot' http://127.0.0.1:18765/ | grep -q '<base href="/api/hassio_ingress/pilot/">'
           curl --fail --silent http://127.0.0.1:18765/flutter_bootstrap.js >/dev/null
