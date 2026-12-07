@@ -25,6 +25,7 @@ use genesis_core::{
     guest_grant,
     ha::{self, HaConfig, Inventory, Link, LinkState, LinkStatus, Registry, RegistrySnapshot},
     ha_command::{self, ExecutionError},
+    ha_migration,
     identity::{self, Role},
     ledger::{Actor, ActorType, CommandRequest, Ledger, LedgerError, Snapshot, Status},
     physical_identity, plan_exec, plan_preview, plan_run, privacy, proactive,
@@ -382,6 +383,7 @@ fn app(state: AppState) -> Router {
             "/v1/energy/tariff",
             get(energy_tariff).put(set_energy_tariff),
         )
+        .route("/v1/migration/ha/preview", get(ha_migration_preview))
         .route(
             "/v1/energy/plan",
             get(energy_plan_view)
@@ -2004,6 +2006,60 @@ async fn energy_plan_preview(
     )
     .map(Json)
     .map_err(energy_plan_refusal)
+}
+
+/// ELYSIUM-481: náhľad migrácie z Home Assistanta. Z HA iba číta
+/// (`get_states`, `automation/config`) a nič nezapíše ani do Genesis.
+async fn ha_migration_preview(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<ha_migration::MigrationPreview>, (StatusCode, Json<Value>)> {
+    household_owner(&headers, &state)
+        .await
+        .map_err(|status| (status, Json(Value::Null)))?;
+    let refusal = |status: StatusCode, code: &str| {
+        (
+            status,
+            Json(serde_json::json!({ "error": code, "detail": null })),
+        )
+    };
+    let Some(ha_config) = state.ha_config.as_ref() else {
+        return Err(refusal(StatusCode::CONFLICT, "ha_not_configured"));
+    };
+    // Bez zámku ledgeru: čítanie z HA môže trvať sekundy.
+    let snapshot = ha_migration::read(ha_config)
+        .await
+        .map_err(|error| match error {
+            ha_migration::MigrationError::Unavailable => {
+                refusal(StatusCode::SERVICE_UNAVAILABLE, "ha_unavailable")
+            }
+            ha_migration::MigrationError::Refused => refusal(StatusCode::BAD_GATEWAY, "ha_refused"),
+        })?;
+    let devices = state.inventory.devices().await;
+    let rooms = state.ha_registry.snapshot().await;
+    let ledger = state.ledger.lock().await;
+    let internal = |error: LedgerError| {
+        tracing::error!(%error, "migration preview failed");
+        refusal(StatusCode::INTERNAL_SERVER_ERROR, "internal_error")
+    };
+    let mut rules = Vec::new();
+    for rule in rule_trigger::active_rules(&ledger, &state.household_id).map_err(internal)? {
+        if let Some((plan, _)) =
+            plan_run::approved(&ledger, &state.household_id, &rule.plan_id, rule.revision)
+                .map_err(internal)?
+        {
+            rules.push(plan);
+        }
+    }
+    Ok(Json(ha_migration::preview(
+        &snapshot,
+        &devices,
+        &rooms,
+        &rules,
+        &state.sensitive_devices,
+        &state.household_id,
+        Utc::now(),
+    )))
 }
 
 /// ELYSIUM-497: platný plán, jeho rozvrh, prechody a vyhodnotenie.
@@ -5641,6 +5697,9 @@ mod tests {
         /// Connections to close right away: a command on them never leaves Genesis.
         drop_connections: Arc<std::sync::Mutex<usize>>,
         calls: Arc<std::sync::Mutex<Vec<(String, bool)>>>,
+        /// Konfigurácia automatizácií pre `automation/config`. Automatizácia
+        /// bez záznamu odpovie chybou, ako keď ju HA nevydá.
+        automations: Arc<std::sync::Mutex<BTreeMap<String, Value>>>,
     }
 
     impl FakeHa {
@@ -5655,6 +5714,7 @@ mod tests {
                 script: Arc::default(),
                 drop_connections: Arc::default(),
                 calls: Arc::default(),
+                automations: Arc::default(),
             };
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let address = listener.local_addr().unwrap();
@@ -5723,6 +5783,25 @@ mod tests {
                             })
                             .collect();
                         let reply = serde_json::json!({"id":message["id"],"type":"result","success":true,"result":states});
+                        if socket.send(text(reply)).await.is_err() {
+                            return;
+                        }
+                    }
+                    Some("automation/config") => {
+                        let config = self
+                            .automations
+                            .lock()
+                            .unwrap()
+                            .get(message["entity_id"].as_str().unwrap_or_default())
+                            .cloned();
+                        let reply = match config {
+                            Some(config) => {
+                                serde_json::json!({"id":message["id"],"type":"result","success":true,"result":{"config":config}})
+                            }
+                            None => {
+                                serde_json::json!({"id":message["id"],"type":"result","success":false,"error":{"code":"not_found"}})
+                            }
+                        };
                         if socket.send(text(reply)).await.is_err() {
                             return;
                         }
@@ -7075,6 +7154,97 @@ mod tests {
         let (status, body) = call(state, "DELETE", "/v1/energy/plan", Some(&owner), None).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
         assert_eq!(body["error"], "energy_plan_missing");
+    }
+
+    /// ELYSIUM-481: náhľad migrácie vidí iba vlastník, číta automatizácie z HA
+    /// a nič nevykoná ani nezapíše.
+    #[tokio::test]
+    async fn the_ha_migration_preview_reads_automations_and_changes_nothing() {
+        let unconfigured = {
+            let mut state = test_state(None);
+            state.write_token = Some("o".repeat(32));
+            state
+        };
+        let owner = "o".repeat(32);
+        let (status, body) = call(
+            unconfigured,
+            "GET",
+            "/v1/migration/ha/preview",
+            Some(&owner),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(body["error"], "ha_not_configured");
+
+        let (state, fake) = plan_state(&[
+            ("light.living", true),
+            ("light.other", false),
+            ("automation.lights_off", true),
+            ("automation.unreadable", false),
+        ])
+        .await;
+        fake.automations.lock().unwrap().insert(
+            "automation.lights_off".to_owned(),
+            serde_json::json!({
+                "triggers": [{"trigger": "state", "entity_id": "light.living", "to": "off"}],
+                "actions": [{"action": "light.turn_off", "target": {"entity_id": "light.other"}}]
+            }),
+        );
+        assert_eq!(
+            call(
+                state.clone(),
+                "GET",
+                "/v1/migration/ha/preview",
+                Some(&"m".repeat(32)),
+                None
+            )
+            .await
+            .0,
+            StatusCode::FORBIDDEN
+        );
+        let ledger_before = state
+            .ledger
+            .lock()
+            .await
+            .recent("pilot-home", 10)
+            .unwrap()
+            .len();
+        let (status, body) = call(
+            state.clone(),
+            "GET",
+            "/v1/migration/ha/preview",
+            Some(&owner),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["preview"], true);
+        assert_eq!(body["summary"]["automations"], 2);
+        assert_eq!(body["summary"]["controllable_entities"], 2);
+        let automations = body["automations"].as_array().unwrap();
+        assert_eq!(automations[0]["entity_id"], "automation.lights_off");
+        assert_eq!(automations[0]["status"], "importable");
+        assert_eq!(automations[0]["enabled"], true);
+        assert_eq!(
+            automations[0]["rule"]["steps"][0]["device_id"],
+            "ha:light.other"
+        );
+        assert_eq!(automations[1]["status"], "config_unavailable");
+        assert_eq!(automations[1]["enabled"], false);
+        // Náhľad nič neposlal do HA ani nezapísal do ledgeru.
+        assert!(fake.calls.lock().unwrap().is_empty());
+        assert_eq!(
+            state
+                .ledger
+                .lock()
+                .await
+                .recent("pilot-home", 10)
+                .unwrap()
+                .len(),
+            ledger_before
+        );
+        assert!(fake.power("light.living"));
     }
 
     /// ELYSIUM-483: audit vydaní vidí iba vlastník a nesie verziu, schému a

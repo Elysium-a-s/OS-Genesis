@@ -12,6 +12,7 @@ pub mod grant;
 pub mod guest_grant;
 pub mod ha;
 pub mod ha_command;
+pub mod ha_migration;
 pub mod identity;
 pub mod ledger;
 pub mod physical_identity;
