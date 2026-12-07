@@ -10,6 +10,19 @@ Shelly Gen2+ vystavuje JSON-RPC 2.0 na `ws://<adresa>/rpc`. Adaptér cez to ist�
 
 ### Párovanie
 
+`GET /v1/adapters/shelly/discovery` (iba vlastník) počas piatich sekúnd
+vyhľadáva mDNS službu `_shelly._tcp.local.`. Vráti najviac 64 návrhov
+`{"host":"192.168.1.40","service":"…"}`. Výsledok iba navrhne adresu;
+nie je dôkazom modelu ani podpory a nič nespáruje. Vlastník zvolený `host`
+pošle do existujúceho párovacieho endpointu, ktorý zariadenie preverí cez RPC.
+Ak mDNS nie je dostupné, endpoint vráti 503 `shelly_discovery_unavailable`.
+Prázdne pole znamená iba to, že počas okna neprišla odpoveď.
+
+HA app zatiaľ používa izolovanú sieť bez `host_network`. Multicast mDNS z nej
+nemusí vidieť LAN zariadenia; túto zmenu sieťového režimu treba posúdiť pred
+zapnutím v pilotnom obraze. Adresa z routera alebo aplikácie Shelly ostáva
+funkčnou cestou prvého párovania.
+
 `POST /v1/adapters/shelly/devices` (iba vlastník) s `{"host": "192.168.1.40"}`:
 
 1. Adresa musí byť v lokálnej sieti: súkromná alebo link-local IP adresa, meno `.local` alebo meno bez domény, voliteľne s portom. Genesis cez párovanie nesiahne na stroj na internete (422 `invalid_host`).
@@ -53,7 +66,7 @@ Povel ide cez `POST /v1/commands` rovnako ako na zariadenie z HA. Platia rovnak�
 ## Čo zatiaľ nie je
 
 - **Heslo zariadenia.** Zariadenie so zapnutou autentifikáciou sa nespáruje. Genesis by musel heslo uložiť a overovať sa digestom SHA-256. To je samostatné rozhodnutie o ukladaní tajomstva.
-- **Vyhľadanie v sieti.** Párovanie je podľa adresy. mDNS (`_shelly._tcp`) by v HA app potreboval `host_network`, čo mení sieťové vystavenie app, preto to nie je v tomto kroku.
+- **mDNS v HA app.** Core má vyhľadávací endpoint, ale izolovaná sieť app nemusí prepustiť multicast; `host_network` sa v tomto kroku nezapína.
 - **Meranie spotreby.** Shelly PM posiela `apower` a `aenergy`, ale tento krok ich ešte nezapisuje do merania ELYSIUM-497.
 - **Energetický plán, hlas a dočasné prístupy (Behavior)** na zariadení Shelly zatiaľ vyžadujú nastavené HA. Jednorazové časové pravidlá a ručné plány už používajú Shelly bez HA (ELYSIUM-479). Stavový trigger Shelly ešte nie je implementovaný; fyzický výpadok HA treba overiť na pilotnom zariadení.
 - **Výstupy iné ako `switch`** (žiarovky `light`, rolety `cover`) sa nepárujú.
