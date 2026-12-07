@@ -66,6 +66,15 @@ Postup:
 
 Preto platí to, čo hovorí aj 348: **pred aktualizáciou si spravte zálohu.** Nie preto, že by migrácia mazala, ale preto, že bez nej sa nedá ísť späť.
 
+**Od verzie so schémou 13 (ELYSIUM-483)** je toho menej ručne:
+
+- Snímok pred migráciou si app robí sama do `/data/backups` (`genesis-ledger-pre-update-v<schéma>-…`) a bez neho migráciu nespustí.
+- Keď novšia verzia návrat povolí, staršia verzia jej databázu prevezme sama. Krok 2 vyššie odpadne a členovia sa nemusia znova párovať.
+- Keď ho nepovolí alebo je databáza poškodená, krok 2 je voľba app `restore_backup` s menom súboru zo zoznamu `GET /v1/backup`. Po úspešnom štarte ju treba vymazať.
+- App má `backup: cold`, takže záloha Home Assistanta vznikne pri zastavenej app a nesie verziu aj databázu naraz.
+
+Čo sa pri štarte stalo, ukazuje `GET /v1/system/releases`. Celé je to v [ELYSIUM-483](ELYSIUM-483-aktualizacia.md).
+
 ## 5. Ako vzniká vydanie
 
 Toto je strana vývoja, nie prevádzky, ale patrí sem, lebo vysvetľuje čísla verzií.

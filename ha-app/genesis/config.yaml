@@ -13,6 +13,9 @@ image: ghcr.io/elysium-a-s/os-genesis-pilot
 ingress: true
 ingress_port: 8080
 watchdog: http://[HOST]:[PORT:8080]/health
+# Záloha Home Assistanta zastaví app a skopíruje /data až potom. Za behu by
+# mohla zachytiť SQLite súbor v strede zápisu (ELYSIUM-483).
+backup: cold
 options:
   read_token: null
   write_token: null
@@ -22,6 +25,7 @@ options:
   behavior_key_id: ""
   behavior_secret: ""
   central_unit_id: ""
+  restore_backup: ""
 schema:
   read_token: password
   write_token: password
@@ -31,3 +35,4 @@ schema:
   behavior_key_id: str?
   behavior_secret: password?
   central_unit_id: str?
+  restore_backup: str?

@@ -115,6 +115,10 @@ jobs:
           # endpoint odpovedal 503, pretože run.sh GENESIS_BACKUP_DIR nenastavil.
           test "$(curl --silent --output /dev/null --write-out '%{http_code}' --request POST --header 'Authorization: Bearer ABCDEFGHIJKLMNOPQRSTUVWXYZ012345' http://127.0.0.1:18765/v1/backup)" = 201
           test -n "$(ls "$RUNNER_TEMP/genesis-data/backups/")"
+          # ELYSIUM-483: audit vydaní nesie verziu z config.yaml, a prvý štart
+          # je jeden riadok `installed`.
+          curl --fail --silent --header 'Authorization: Bearer ABCDEFGHIJKLMNOPQRSTUVWXYZ012345' http://127.0.0.1:18765/v1/system/releases \
+            | jq -e --arg v '${{ steps.app.outputs.version }}' '.app_version == $v and ([.events[] | select(.event == "installed")] | length) == 1' >/dev/null
           # Nenastavený Behavior kanál je vlastný stav, nie pád pri štarte: app
           # bez tých možností musí bežať a endpoint to má povedať menom.
           curl --silent --request POST --header 'Content-Type: application/json' --data '{}' http://127.0.0.1:18765/v1/behavior/decisions | grep -q behavior_channel_not_configured
@@ -125,6 +129,9 @@ jobs:
           done
           curl --fail --silent http://127.0.0.1:18765/health
           test -s "$RUNNER_TEMP/genesis-data/genesis-ledger.sqlite3"
+          # Reštart tej istej verzie do auditu nepíše nič.
+          curl --fail --silent --header 'Authorization: Bearer ABCDEFGHIJKLMNOPQRSTUVWXYZ012345' http://127.0.0.1:18765/v1/system/releases \
+            | jq -e '(.events | length) == 1' >/dev/null
           docker stats --no-stream --format '{{.MemUsage}} {{.CPUPerc}}' "$container"
       - name: Check the Behavior channel comes up when it is configured
         shell: bash

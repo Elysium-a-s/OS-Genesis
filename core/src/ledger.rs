@@ -105,7 +105,11 @@ pub enum LedgerError {
 /// pretože by o jej obsahu nevedela — a to je presne cesta, ako sa stratia
 /// aktívne pravidlá. Zábrana platí od tejto verzie dopredu; databázy, ktoré
 /// vznikli pred ňou, majú nulu a berú sa ako „táto verzia".
-pub const SCHEMA_VERSION: i64 = 12;
+///
+/// Pri zvýšení rozhodni aj `upgrade::DOWNGRADE_FLOOR`: smie starší binár túto
+/// databázu prevziať a novým údajom nerozumieť? Schéma 13 pridáva audit
+/// vydaní a hranicu návratu (ELYSIUM-483).
+pub const SCHEMA_VERSION: i64 = 13;
 
 pub struct Ledger {
     connection: Connection,
@@ -165,6 +169,8 @@ impl Ledger {
         connection.execute_batch(crate::physical_identity::SCHEMA)?;
         connection.execute_batch(crate::privacy::SCHEMA)?;
         connection.execute_batch(crate::support_access::SCHEMA)?;
+        connection.execute_batch(crate::upgrade::SCHEMA)?;
+        crate::upgrade::write_meta(&connection)?;
         // Verzia sa zapíše až po tom, čo schéma naozaj existuje. Keby zápis
         // predchádzal, prerušené otvorenie by nechalo databázu označenú za
         // hotovú bez toho, aby bola.
