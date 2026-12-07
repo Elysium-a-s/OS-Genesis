@@ -192,6 +192,18 @@ void main() {
     );
     await _press(tester, find.text('Uplatniť kód'));
 
+    expect(seen.any((request) => request.url.path.endsWith('/v1/pairings/redeem')),
+        isTrue);
+    expect(seen.any((request) => request.url.path.endsWith('/v1/me')), isTrue);
+    expect(seen.any((request) => request.url.path.endsWith('/v1/inventory')),
+        isTrue);
+    await tester.scrollUntilVisible(
+      find.text('Zariadenia'),
+      -200,
+      scrollable: find.byType(Scrollable).first,
+    );
+    await _settle(tester);
+
     expect(find.text('Pripoj sa k domácnosti'), findsNothing);
     expect(find.text('Zariadenia'), findsOneWidget);
     expect(find.text('U Kováčov'), findsWidgets);
