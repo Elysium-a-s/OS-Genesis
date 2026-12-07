@@ -100,6 +100,16 @@ Ledger zatiaľ žiadny príkaz sám neodosiela a nemá HTTP endpoint. Idempotenc
 
 ## Lokálne triggery (ELYSIUM-465)
 
+Časové pravidlo, ktorého kroky cielia spárované Shelly Gen2+ zariadenie,
+sa vykoná aj bez nakonfigurovaného Home Assistanta. Prejde rovnakým ledgerom
+ako ručný povel a beh pokračuje iba po `device_confirmed`. Ak sa krok nedá
+odoslať alebo potvrdiť, beh sa nezaznačí ako úspešný. Kompenzácia Shelly
+kroku zatiaľ nemá čerstvý kontext zmeny porovnateľný s HA; pri neistote
+radšej otvorí incident `unknown`, než aby poslala neoverený spätný povel.
+Zariadenia cez HA pri výpadku HA zostávajú nedostupné; lokálna cesta Shelly
+na HA pripojení nezávisí. Toto je overené automatickým testom s falošným
+lokálnym zariadením, fyzický pilot ešte chýba.
+
 Vlastník môže zaregistrovať jednorazový časový trigger cez `POST /v1/rule-triggers` s `household_id`, `plan_id`, `revision` a `trigger: {"type":"at","at":"...Z"}`. Core ho každých 30 sekúnd vyhodnotí aj bez internetu alebo HA spojenia. `GET /v1/rule-fires` vracia najviac 100 posledných trvalo uložených výskytov. Unikátny kľúč `(household_id, plan_id, revision, occurrence_key)` zabráni ďalšiemu výskytu po reštarte. Zmena revízie vyžaduje vyššie číslo; rovnaká revízia s iným obsahom sa odmietne.
 
 Vlastník môže zaregistrovať aj stavový trigger `{"type":"device_state","device_id":"ha:light.living","capability_id":"power","value":true}` pre zariadenie v aktuálnom HA inventári. HA WebSocket udalosť ho vyhodnotí iba pri známej zmene `off → on`, platnom kontexte poskytovateľa a bez zhody s vlastným alebo neistým povelom Genesis. Rovnaký kontext pre daný plán a revíziu vytvorí iba jeden výskyt. Pri chýbajúcom kontexte, neznámom starom stave alebo neistom pôvode sa výskyt nevytvorí.
