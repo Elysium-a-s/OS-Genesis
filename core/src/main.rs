@@ -8192,6 +8192,10 @@ mod tests {
             StatusCode::CREATED
         );
         assert!(state.ha_config.is_none());
+        {
+            let ledger = state.ledger.lock().await;
+            assert_eq!(rule_trigger::due(&ledger, "pilot-home", now).unwrap().len(), 1);
+        }
         assert_eq!(execute_rule_fires(&state, now).await.unwrap(), 1);
         assert_eq!(execute_rule_fires(&state, now).await.unwrap(), 0);
         assert_eq!(*sets.lock().unwrap(), [true]);
