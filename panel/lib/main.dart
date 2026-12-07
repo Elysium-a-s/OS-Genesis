@@ -87,6 +87,8 @@ class _GenesisHomeState extends State<GenesisHome> {
   String? _inventoryError;
   List<GenesisMergeProposal> _mergeProposals = [];
   String? _mergeError;
+  GenesisDependencyGraph? _dependencyGraph;
+  String? _dependencyError;
   bool _mergingIdentity = false;
   GenesisCommand? _lastCommand;
   String? _commandMessage;
@@ -167,6 +169,8 @@ class _GenesisHomeState extends State<GenesisHome> {
       _inventory = null;
       _mergeProposals = [];
       _mergeError = null;
+      _dependencyGraph = null;
+      _dependencyError = null;
       _diagnostics = null;
       _credentials = [];
       _commands = [];
@@ -234,10 +238,12 @@ class _GenesisHomeState extends State<GenesisHome> {
       }
       if (principal.role == 'owner') {
         await _refreshMergeProposals(api);
+        await _refreshDependencies(api);
         await _refreshCredentials();
         await _refreshBackups();
       } else if (mounted) {
-        setState(() { _mergeProposals = []; _mergeError = null; });
+        setState(() { _mergeProposals = []; _mergeError = null;
+          _dependencyGraph = null; _dependencyError = null; });
       }
     } on GenesisUnauthorized {
       await _accessWasRefused();
@@ -262,6 +268,18 @@ class _GenesisHomeState extends State<GenesisHome> {
       await _accessWasRefused();
     } catch (_) {
       if (mounted) setState(() { _mergeProposals = []; _mergeError = 'Návrhy zlúčenia sa nepodarilo načítať.'; });
+    }
+  }
+
+  Future<void> _refreshDependencies(GenesisApi api) async {
+    try {
+      final graph = await api.dependencies(_accessToken.text);
+      if (mounted) setState(() { _dependencyGraph = graph; _dependencyError = null; });
+    } on GenesisUnauthorized {
+      await _accessWasRefused();
+    } catch (_) {
+      if (mounted) setState(() { _dependencyGraph = null;
+        _dependencyError = 'Väzby domácnosti sa nepodarilo načítať.'; });
     }
   }
 
@@ -697,6 +715,10 @@ class _GenesisHomeState extends State<GenesisHome> {
                   _hero(),
                   const SizedBox(height: ElysiumLayout.sectionSpacing + 8),
                   _devicesSection(),
+                  if (_principal?.role == 'owner') ...[
+                    const SizedBox(height: ElysiumLayout.sectionSpacing + 8),
+                    _dependenciesSection(),
+                  ],
                   const SizedBox(height: ElysiumLayout.sectionSpacing + 8),
                   _operationsSection(),
                   const SizedBox(height: ElysiumLayout.sectionSpacing + 8),
@@ -838,6 +860,50 @@ class _GenesisHomeState extends State<GenesisHome> {
         ],
       ],
     );
+  }
+
+  Widget _dependenciesSection() {
+    final theme = Theme.of(context);
+    final graph = _dependencyGraph;
+    final impact = graph?.impacts.where(
+      (item) => item['adapter_id'] == 'adapter:home_assistant',
+    ).firstOrNull;
+    final endpoints = (impact?['endpoint_ids'] as List<dynamic>? ?? const []);
+    final physical = (impact?['physical_device_ids'] as List<dynamic>? ?? const []);
+    final plans = (impact?['plan_ids'] as List<dynamic>? ?? const []);
+    return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+      const ElysiumSectionLabel('Väzby domácnosti'),
+      const SizedBox(height: 10),
+      Text('Zariadenie → cesta cez integráciu; schválené pravidlo → cieľ. '
+        'Zobrazenie je len na čítanie a vidí ho vlastník.',
+        style: theme.textTheme.bodyMedium),
+      const SizedBox(height: 12),
+      if (_dependencyError != null)
+        ElysiumCard(accent: ElysiumColors.caution,
+          child: Text(_dependencyError!, style: theme.textTheme.bodyMedium)),
+      if (graph != null) ElysiumCard(child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start, children: [
+          Text('Výpadok Home Assistanta by zasiahol ${endpoints.length} ciest, '
+            '${physical.length} fyzických zariadení a ${plans.length} aktívnych pravidiel.',
+            style: theme.textTheme.titleMedium),
+          if (!graph.complete) ...[
+            const SizedBox(height: 8),
+            Text('Graf je neúplný: HA nie je pripojený alebo register nebol celý načítaný. '
+              'Nulový počet preto neznamená nulový dopad.',
+              style: theme.textTheme.bodyMedium),
+          ],
+          ExpansionTile(title: const Text('Zobraziť uzly a väzby'),
+            children: [
+              for (final node in graph.nodes)
+                ListTile(dense: true, title: Text(node['label'] as String),
+                  subtitle: Text('${node['kind']} · ${node['state'] ?? '—'}')),
+              for (final edge in graph.edges)
+                ListTile(dense: true,
+                  title: Text('${edge['from']} → ${edge['to']}'),
+                  subtitle: Text('${edge['relation']} · zdroj: ${edge['source']}')),
+            ]),
+        ])),
+    ]);
   }
 
   /// Prečo je zoznam prázdny.
