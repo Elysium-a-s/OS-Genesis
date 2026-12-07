@@ -55,7 +55,7 @@ Povel ide cez `POST /v1/commands` rovnako ako na zariadenie z HA. Platia rovnak�
 - **Heslo zariadenia.** Zariadenie so zapnutou autentifikáciou sa nespáruje. Genesis by musel heslo uložiť a overovať sa digestom SHA-256. To je samostatné rozhodnutie o ukladaní tajomstva.
 - **Vyhľadanie v sieti.** Párovanie je podľa adresy. mDNS (`_shelly._tcp`) by v HA app potreboval `host_network`, čo mení sieťové vystavenie app, preto to nie je v tomto kroku.
 - **Meranie spotreby.** Shelly PM posiela `apower` a `aenergy`, ale tento krok ich ešte nezapisuje do merania ELYSIUM-497.
-- **Pravidlá, energetický plán, hlas a dočasné prístupy (Behavior)** na zariadení Shelly zatiaľ vyžadujú nastavené HA, lebo ich spúšťače čakajú na spojenie s HA. Bez HA zatiaľ ide panel a `POST /v1/commands`.
+- **Energetický plán, hlas a dočasné prístupy (Behavior)** na zariadení Shelly zatiaľ vyžadujú nastavené HA. Jednorazové časové pravidlá a ručné plány už používajú Shelly bez HA (ELYSIUM-479). Stavový trigger Shelly ešte nie je implementovaný; fyzický výpadok HA treba overiť na pilotnom zariadení.
 - **Výstupy iné ako `switch`** (žiarovky `light`, rolety `cover`) sa nepárujú.
 
 ## Fyzické overenie (asi 20 minút)
