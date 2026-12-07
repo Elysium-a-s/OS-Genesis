@@ -520,7 +520,7 @@ async fn run(
     let actor_id = actor.actor_id.clone();
     let command_id = format!("cmd:{}", Uuid::new_v4());
     let command = match ha_command::run_power_command(
-        config,
+        Some(config),
         inventory,
         ledger,
         CommandRequest {

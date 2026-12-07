@@ -33,7 +33,7 @@ use genesis_core::{
     rule_portability::{self, PortableRule},
     rule_simulation,
     rule_trigger::{self, RuleTrigger, Trigger},
-    support_access, upgrade, voice, voice_memory, voice_session,
+    shelly, support_access, upgrade, voice, voice_memory, voice_session,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -243,6 +243,8 @@ struct AppState {
     /// Identita tejto jednotky. Keď je nastavená, rozhodnutie adresované inej
     /// jednotke tej istej domácnosti sa odmietne.
     central_unit_id: Option<String>,
+    /// Spojenia so spárovanými zariadeniami Shelly (ELYSIUM-476).
+    shelly: shelly::Adapter,
 }
 
 #[derive(Deserialize)]
@@ -382,6 +384,14 @@ fn app(state: AppState) -> Router {
         .route(
             "/v1/energy/tariff",
             get(energy_tariff).put(set_energy_tariff),
+        )
+        .route(
+            "/v1/adapters/shelly/devices",
+            get(shelly_devices).post(pair_shelly),
+        )
+        .route(
+            "/v1/adapters/shelly/devices/{shelly_id}",
+            axum::routing::delete(unpair_shelly),
         )
         .route("/v1/migration/ha/preview", get(ha_migration_preview))
         .route("/v1/migration/ha/moves", get(ha_migration_moves))
@@ -878,13 +888,14 @@ async fn create_command(
     let caller = authorized_controller(&headers, &state, &input.household_id)
         .await
         .map_err(|refusal| refusal.status)?;
-    let ha_config = state
-        .ha_config
-        .as_ref()
-        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    // Bez HA ide povel iba na zariadenie lokálneho adaptéra (ELYSIUM-476).
+    // Ostatné ostávajú 503 ako doteraz: jednotka bez HA ich nemá ako poslať.
+    if state.ha_config.is_none() && !input.device_id.starts_with(shelly::DEVICE_PREFIX) {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
     let mut ledger = state.ledger.lock().await;
     let snapshot = ha_command::run_power_command(
-        ha_config,
+        state.ha_config.as_ref(),
         &state.inventory,
         &mut ledger,
         CommandRequest {
@@ -1263,7 +1274,7 @@ async fn send_plan_command(
         idempotency_key: format!("plan:{}:{}", command.purpose, Uuid::new_v4()),
         correlation_id: command.run_id.to_owned(),
     };
-    match ha_command::run_power_command(ha_config, &state.inventory, ledger, request).await {
+    match ha_command::run_power_command(Some(ha_config), &state.inventory, ledger, request).await {
         Ok(snapshot) => {
             let retry = plan_exec::retry_safe(&snapshot);
             Ok((snapshot.status, retry))
@@ -1816,7 +1827,7 @@ async fn guest_command(
         .as_ref()
         .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
     let snapshot = ha_command::run_power_command(
-        ha_config,
+        Some(ha_config),
         &state.inventory,
         &mut ledger,
         CommandRequest {
@@ -2029,6 +2040,128 @@ async fn energy_plan_preview(
     )
     .map(Json)
     .map_err(energy_plan_refusal)
+}
+
+/// Spárované zariadenie Shelly a zdravie jeho spojenia.
+#[derive(Serialize)]
+struct ShellyView {
+    #[serde(flatten)]
+    paired: shelly::Paired,
+    device_ids: Vec<String>,
+    health: shelly::Health,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PairShelly {
+    host: String,
+}
+
+fn shelly_refusal(error: shelly::ShellyError) -> (StatusCode, Json<Value>) {
+    use shelly::ShellyError;
+    let (status, code) = match &error {
+        ShellyError::InvalidHost => (StatusCode::UNPROCESSABLE_ENTITY, "invalid_host"),
+        ShellyError::Unreachable => (StatusCode::SERVICE_UNAVAILABLE, "shelly_unreachable"),
+        ShellyError::AuthRequired => (StatusCode::CONFLICT, "shelly_auth_required"),
+        ShellyError::Unsupported(_) => (StatusCode::UNPROCESSABLE_ENTITY, "shelly_unsupported"),
+        ShellyError::Protocol | ShellyError::Refused(_) => {
+            (StatusCode::BAD_GATEWAY, "shelly_protocol")
+        }
+        ShellyError::Ledger(_) => {
+            tracing::error!(%error, "Shelly adapter failed");
+            (StatusCode::INTERNAL_SERVER_ERROR, "internal_error")
+        }
+    };
+    let detail = match &error {
+        ShellyError::Unsupported(reason) => Some(reason.clone()),
+        _ => None,
+    };
+    (
+        status,
+        Json(serde_json::json!({ "error": code, "detail": detail })),
+    )
+}
+
+async fn shelly_view(state: &AppState, paired: shelly::Paired) -> ShellyView {
+    ShellyView {
+        device_ids: paired
+            .switches
+            .iter()
+            .map(|switch| shelly::device_id(&paired.shelly_id, *switch))
+            .collect(),
+        health: state.shelly.health(&paired.shelly_id).await,
+        paired,
+    }
+}
+
+/// ELYSIUM-476: spárované zariadenia Shelly a zdravie ich spojenia.
+async fn shelly_devices(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<ShellyView>>, (StatusCode, Json<Value>)> {
+    household_owner(&headers, &state)
+        .await
+        .map_err(|status| (status, Json(Value::Null)))?;
+    let paired =
+        shelly::paired(&*state.ledger.lock().await, &state.household_id).map_err(shelly_refusal)?;
+    let mut views = Vec::new();
+    for item in paired {
+        views.push(shelly_view(&state, item).await);
+    }
+    Ok(Json(views))
+}
+
+/// ELYSIUM-476: spáruje zariadenie Shelly podľa adresy v lokálnej sieti.
+/// Zariadenie sa najprv prečíta; zapamätá sa, iba keď je Gen2+, bez hesla a
+/// má aspoň jeden výstup.
+async fn pair_shelly(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(input): Json<PairShelly>,
+) -> Result<(StatusCode, Json<ShellyView>), (StatusCode, Json<Value>)> {
+    let caller = household_owner(&headers, &state)
+        .await
+        .map_err(|status| (status, Json(Value::Null)))?;
+    let host = input.host.trim().to_owned();
+    let probe = shelly::probe(&host).await.map_err(shelly_refusal)?;
+    let paired = shelly::pair(
+        &*state.ledger.lock().await,
+        &state.household_id,
+        &host,
+        &probe,
+        &caller.actor_id,
+        Utc::now(),
+    )
+    .map_err(shelly_refusal)?;
+    tracing::info!(shelly_id = %paired.shelly_id, model = %paired.model, "Shelly device paired");
+    state
+        .shelly
+        .start(paired.clone(), state.inventory.clone())
+        .await;
+    Ok((StatusCode::CREATED, Json(shelly_view(&state, paired).await)))
+}
+
+/// ELYSIUM-476: zabudne zariadenie Shelly a odoberie jeho výstupy z inventára.
+/// Povely a ich audit v ledgeri ostanú.
+async fn unpair_shelly(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(shelly_id): Path<String>,
+) -> Result<StatusCode, (StatusCode, Json<Value>)> {
+    household_owner(&headers, &state)
+        .await
+        .map_err(|status| (status, Json(Value::Null)))?;
+    let removed = shelly::unpair(&*state.ledger.lock().await, &state.household_id, &shelly_id)
+        .map_err(shelly_refusal)?;
+    if !removed {
+        return Err((
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "shelly_not_paired", "detail": null })),
+        ));
+    }
+    state.shelly.stop(&shelly_id, &state.inventory).await;
+    tracing::info!(%shelly_id, "Shelly device unpaired");
+    Ok(StatusCode::NO_CONTENT)
 }
 
 type MigrationRefusal = (StatusCode, Json<Value>);
@@ -3775,7 +3908,7 @@ async fn run_energy_plan(
             correlation_id: transition.plan_id.clone(),
         };
         let (outcome, reason) = match ha_command::run_power_command(
-            ha_config,
+            Some(ha_config),
             &state.inventory,
             &mut ledger,
             request,
@@ -4309,7 +4442,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ha_registry,
         behavior_channel,
         central_unit_id: env::var("GENESIS_CENTRAL_UNIT_ID").ok(),
+        shelly: shelly::Adapter::default(),
     };
+    // Spárované zariadenia Shelly majú vlastné spojenie a nečakajú na HA.
+    let paired_shelly = shelly::paired(&*state.ledger.lock().await, &state.household_id)
+        .map_err(std::io::Error::other)?;
+    for paired in paired_shelly {
+        state.shelly.start(paired, state.inventory.clone()).await;
+    }
     tokio::spawn(rule_run_executor(state.clone()));
     tokio::spawn(energy_plan_runner(state.clone()));
     let router = with_ingress_guard(
@@ -4362,6 +4502,7 @@ mod tests {
             ha_registry: Registry::new(),
             behavior_channel: None,
             central_unit_id: None,
+            shelly: shelly::Adapter::default(),
         }
     }
 
@@ -7814,6 +7955,188 @@ mod tests {
             ha_migration::active_move(&ledger, "pilot-home", "automation.lights_off").unwrap(),
             None
         );
+    }
+
+    /// Najmenšie falošné zariadenie Shelly Gen2: odpovedá na RPC párovania,
+    /// stavu a povelu cez WebSocket. Vráti adresu a zoznam prijatých
+    /// `Switch.Set`.
+    async fn fake_shelly(id: &'static str) -> (String, Arc<std::sync::Mutex<Vec<bool>>>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let host = listener.local_addr().unwrap().to_string();
+        let sets: Arc<std::sync::Mutex<Vec<bool>>> = Arc::default();
+        let output = Arc::new(std::sync::Mutex::new((false, "init")));
+        let recorded = Arc::clone(&sets);
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let sets = Arc::clone(&recorded);
+                let output = Arc::clone(&output);
+                tokio::spawn(async move {
+                    let mut socket = accept_async(stream).await.unwrap();
+                    while let Some(Ok(frame)) = socket.next().await {
+                        let Ok(request) =
+                            serde_json::from_str::<Value>(frame.to_text().unwrap_or(""))
+                        else {
+                            continue;
+                        };
+                        let switch = |output: &std::sync::Mutex<(bool, &str)>| {
+                            let (on, source) = *output.lock().unwrap();
+                            serde_json::json!({"id": 0, "output": on, "source": source})
+                        };
+                        let result = match request["method"].as_str() {
+                            Some("Shelly.GetDeviceInfo") => serde_json::json!({
+                                "id": id, "gen": 2, "model": "SNSW-001P16EU", "app": "Plus1PM",
+                                "ver": "1.0.8", "auth_en": false, "name": "Bojler"
+                            }),
+                            Some("Shelly.GetStatus") => {
+                                serde_json::json!({"switch:0": switch(&output)})
+                            }
+                            Some("Switch.GetStatus") => switch(&output),
+                            Some("Switch.Set") => {
+                                let on = request["params"]["on"].as_bool().unwrap();
+                                sets.lock().unwrap().push(on);
+                                let was_on = output.lock().unwrap().0;
+                                *output.lock().unwrap() = (on, "WS_in");
+                                serde_json::json!({"was_on": was_on})
+                            }
+                            _ => continue,
+                        };
+                        let reply =
+                            serde_json::json!({"id": request["id"], "src": id, "result": result});
+                        if socket
+                            .send(Message::Text(reply.to_string().into()))
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        (host, sets)
+    }
+
+    /// ELYSIUM-476: zariadenie Shelly sa spáruje a ovláda cez ten istý ledger
+    /// povelov **bez Home Assistanta** a výsledok je potvrdený zariadením.
+    #[tokio::test]
+    async fn a_shelly_device_pairs_and_takes_commands_without_home_assistant() {
+        let mut state = test_state(None);
+        state.write_token = Some("o".repeat(32));
+        state.member_token = Some("m".repeat(32));
+        assert!(state.ha_config.is_none());
+        let owner = "o".repeat(32);
+        let (host, sets) = fake_shelly("shellyplus1pm-a8032ab12345").await;
+        let pair = |host: &str| serde_json::json!({"host": host}).to_string();
+
+        assert_eq!(
+            call(
+                state.clone(),
+                "POST",
+                "/v1/adapters/shelly/devices",
+                Some(&"m".repeat(32)),
+                Some(pair(&host))
+            )
+            .await
+            .0,
+            StatusCode::FORBIDDEN
+        );
+        let (status, body) = call(
+            state.clone(),
+            "POST",
+            "/v1/adapters/shelly/devices",
+            Some(&owner),
+            Some(pair("8.8.8.8")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(body["error"], "invalid_host");
+
+        let (status, body) = call(
+            state.clone(),
+            "POST",
+            "/v1/adapters/shelly/devices",
+            Some(&owner),
+            Some(pair(&host)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        assert_eq!(body["shelly_id"], "shellyplus1pm-a8032ab12345");
+        assert_eq!(body["app"], "Plus1PM");
+        let device_id = "shelly:shellyplus1pm-a8032ab12345:switch:0";
+        assert_eq!(body["device_ids"], serde_json::json!([device_id]));
+
+        // Spojenie naplní inventár; zariadenie je v zozname zariadení.
+        let mut online = false;
+        for _ in 0..200 {
+            online = state.inventory.devices().await.iter().any(|device| {
+                device.device_id == device_id && device.availability == ha::Availability::Online
+            });
+            if online {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(online);
+        let (_, listed) = call(
+            state.clone(),
+            "GET",
+            "/v1/adapters/shelly/devices",
+            Some(&owner),
+            None,
+        )
+        .await;
+        assert_eq!(listed[0]["health"]["connected"], true);
+        assert_eq!(listed[0]["name"], "Bojler");
+
+        let (status, command) = call(
+            state.clone(),
+            "POST",
+            "/v1/commands",
+            Some(&owner),
+            Some(
+                serde_json::json!({
+                    "household_id": "pilot-home", "device_id": device_id, "value": true,
+                    "idempotency_key": "shelly-on-1", "correlation_id": "shelly-on-1"
+                })
+                .to_string(),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{command}");
+        assert_eq!(command["status"], "device_confirmed");
+        assert_eq!(*sets.lock().unwrap(), [true]);
+
+        let (status, _) = call(
+            state.clone(),
+            "DELETE",
+            "/v1/adapters/shelly/devices/shellyplus1pm-a8032ab12345",
+            Some(&owner),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert!(state.inventory.devices().await.is_empty());
+        // Audit povelu ostal.
+        assert_eq!(
+            state
+                .ledger
+                .lock()
+                .await
+                .recent("pilot-home", 10)
+                .unwrap()
+                .len(),
+            1
+        );
+        let (status, body) = call(
+            state,
+            "DELETE",
+            "/v1/adapters/shelly/devices/shellyplus1pm-a8032ab12345",
+            Some(&owner),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(body["error"], "shelly_not_paired");
     }
 
     /// ELYSIUM-483: audit vydaní vidí iba vlastník a nesie verziu, schému a

@@ -20,4 +20,5 @@ Sem patria potvrdené rozhodnutia architektúry, postup nasadenia, prevádzka a 
 
 ## Protokoly
 
+- [ELYSIUM-476 — prvý natívny lokálny adaptér, Shelly](ELYSIUM-476-shelly.md): Shelly Gen2+ cez lokálne RPC bez HA a bez cloudu. Párovanie podľa adresy, stav a udalosti, povel potvrdený zariadením len s jeho vlastným zdrojom, čo zatiaľ nie je, a fyzické overenie.
 - [ELYSIUM-349 — Matter a Thread na pilotnom hardvéri](ELYSIUM-349-matter-thread.md): rádiový hardvér Green, čo z Matteru funguje už dnes cez Home Assistant, možnosti SDK, a rozhodnutie odložiť natívnu implementáciu. Podpora nie je deklarovaná — fyzický test je rozpísaný, ale neprebehol.

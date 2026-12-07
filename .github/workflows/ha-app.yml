@@ -153,6 +153,12 @@ jobs:
             http://127.0.0.1:18765/v1/migration/ha/preview | jq -e '.error == "ha_unavailable"' >/dev/null
           curl --fail --silent --header 'Authorization: Bearer ABCDEFGHIJKLMNOPQRSTUVWXYZ012345' \
             http://127.0.0.1:18765/v1/migration/ha/moves | jq -e '. == []' >/dev/null
+          # Shelly: nič spárované a adresa mimo lokálnej siete sa odmietne.
+          curl --fail --silent --header 'Authorization: Bearer ABCDEFGHIJKLMNOPQRSTUVWXYZ012345' \
+            http://127.0.0.1:18765/v1/adapters/shelly/devices | jq -e '. == []' >/dev/null
+          curl --silent --request POST --header 'Authorization: Bearer ABCDEFGHIJKLMNOPQRSTUVWXYZ012345' --header 'Content-Type: application/json' \
+            --data '{"host":"8.8.8.8"}' \
+            http://127.0.0.1:18765/v1/adapters/shelly/devices | jq -e '.error == "invalid_host"' >/dev/null
           # Reštart tej istej verzie do auditu nepíše nič.
           curl --fail --silent --header 'Authorization: Bearer ABCDEFGHIJKLMNOPQRSTUVWXYZ012345' http://127.0.0.1:18765/v1/system/releases \
             | jq -e '(.events | length) == 1' >/dev/null

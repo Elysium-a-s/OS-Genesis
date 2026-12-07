@@ -63,8 +63,22 @@ impl Inventory {
                 energy.insert(reading.sensor_id.clone(), reading);
             }
         }
-        *self.devices.write().await = devices;
-        *self.energy.write().await = energy;
+        // Snímok HA nahrádza iba to, čo pochádza z HA. Zariadenia lokálnych
+        // adaptérov (ELYSIUM-476) žijú vedľa a HA o nich nevie.
+        let mut current = self.devices.write().await;
+        current.retain(|device_id, _| !device_id.starts_with("ha:"));
+        current.extend(devices);
+        let mut readings = self.energy.write().await;
+        readings.retain(|sensor_id, _| !sensor_id.starts_with("ha:"));
+        readings.extend(energy);
+    }
+
+    /// Nahradí zariadenia jedného lokálneho adaptéra, ktorých `device_id`
+    /// začína `prefix`. Ostatné zariadenia, aj z HA, ostanú.
+    pub(crate) async fn put_devices(&self, prefix: &str, devices: Vec<Device>) {
+        let mut current = self.devices.write().await;
+        current.retain(|device_id, _| !device_id.starts_with(prefix));
+        current.extend(by_device_id(devices));
     }
 
     async fn apply_event(&self, event: &Value) {
@@ -112,13 +126,27 @@ impl Inventory {
     }
 
     async fn mark_unknown(&self) {
-        for device in self.devices.write().await.values_mut() {
+        // Výpadok HA sa týka iba zariadení z HA. Lokálny adaptér má vlastné
+        // spojenie a vlastný stav.
+        for device in self
+            .devices
+            .write()
+            .await
+            .values_mut()
+            .filter(|device| device.device_id.starts_with("ha:"))
+        {
             device.availability = Availability::Unknown;
             device.power = None;
         }
         // Bez sedenia nie je ani posledné meranie platné. Stará hodnota by sa
         // inak zapísala ako nová vzorka a spotreba by rástla z ničoho.
-        for reading in self.energy.write().await.values_mut() {
+        for reading in self
+            .energy
+            .write()
+            .await
+            .values_mut()
+            .filter(|reading| reading.sensor_id.starts_with("ha:"))
+        {
             reading.availability = Availability::Unknown;
             reading.value = None;
         }
@@ -152,6 +180,10 @@ pub enum Availability {
 pub enum StateSource {
     HaSnapshot,
     HaEvent,
+    /// Stav prečítaný priamo zo zariadenia lokálnym adaptérom (ELYSIUM-476).
+    DeviceSnapshot,
+    /// Udalosť, ktorú zariadenie poslalo lokálnemu adaptéru samo.
+    DeviceEvent,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]

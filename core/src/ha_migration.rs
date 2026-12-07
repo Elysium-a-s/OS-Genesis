@@ -1172,7 +1172,7 @@ pub fn active_move(
 pub fn moves(ledger: &Ledger, household_id: &str) -> Result<Vec<Move>, LedgerError> {
     let mut statement = ledger.connection().prepare(&format!(
         "SELECT {MOVE_COLUMNS} FROM ha_migrations WHERE household_id = ?1
-         ORDER BY moved_at DESC, move_id LIMIT 200"
+         ORDER BY moved_at DESC, rowid DESC LIMIT 200"
     ))?;
     let rows = statement
         .query_map([household_id], move_from_row)?
