@@ -562,9 +562,9 @@ fn contract_v1_id(value: &str) -> bool {
             .bytes()
             .next()
             .is_some_and(|byte| byte.is_ascii_alphanumeric())
-        && value.bytes().all(|byte| {
-            byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b':' | b'-')
-        })
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b':' | b'-'))
 }
 
 fn contract_v1_text(value: &str, max_chars: usize) -> bool {
@@ -4679,8 +4679,7 @@ mod tests {
                 "availability": "online"
             }])
         );
-        let (status, panel_devices) =
-            call(state, "GET", "/v1/devices", Some(&token), None).await;
+        let (status, panel_devices) = call(state, "GET", "/v1/devices", Some(&token), None).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(panel_devices[0]["power"], true);
     }
@@ -4692,7 +4691,14 @@ mod tests {
         state.write_token = Some(token.clone());
         state.inventory = Inventory::with(vec![pilot_light("ha:light.living", &"x".repeat(161))]);
 
-        let (status, _) = call(state, "GET", "/v1/contracts/1.0/devices", Some(&token), None).await;
+        let (status, _) = call(
+            state,
+            "GET",
+            "/v1/contracts/1.0/devices",
+            Some(&token),
+            None,
+        )
+        .await;
         assert_eq!(status, StatusCode::BAD_GATEWAY);
     }
 
