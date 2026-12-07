@@ -42,7 +42,7 @@ pub const RETENTION_DAYS: i64 = 35;
 
 /// Dlhšia medzera medzi vzorkami výkonu sa neintegruje. Výkon v nej mohol byť
 /// akýkoľvek a priemer dvoch koncov by bol vymyslené číslo.
-const MAX_GAP_SECONDS: i64 = 15 * 60;
+pub(crate) const MAX_GAP_SECONDS: i64 = 15 * 60;
 
 /// Od tohto pokrytia sa spotreba berie ako úplná.
 const COMPLETE_COVERAGE: f64 = 0.95;
@@ -123,6 +123,17 @@ pub fn consumption(
     from: DateTime<Utc>,
     to: DateTime<Utc>,
 ) -> Result<Consumption, LedgerError> {
+    let samples = samples(ledger, sensor_id, from, to)?;
+    Ok(integrate(kind, &samples, (to - from).num_seconds()))
+}
+
+/// Vzorky senzora v čase, najstaršia prvá.
+pub(crate) fn samples(
+    ledger: &Ledger,
+    sensor_id: &str,
+    from: DateTime<Utc>,
+    to: DateTime<Utc>,
+) -> Result<Vec<(f64, DateTime<Utc>)>, LedgerError> {
     let mut statement = ledger.connection().prepare(
         "SELECT value, sampled_at FROM energy_samples
          WHERE sensor_id = ?1 AND sampled_at >= ?2 AND sampled_at <= ?3
@@ -140,7 +151,7 @@ pub fn consumption(
                 .map(|at| (value, at.with_timezone(&Utc)))
         })
         .collect::<Vec<_>>();
-    Ok(integrate(kind, &samples, (to - from).num_seconds()))
+    Ok(samples)
 }
 
 fn integrate(kind: EnergyKind, samples: &[(f64, DateTime<Utc>)], window: i64) -> Consumption {

@@ -20,7 +20,7 @@ use genesis_core::{
     adapter_health, alerts, backup,
     behavior_channel::{self, BehaviorChannel, SignedRequest},
     behavior_decision::{BehaviorDecision, Operation},
-    dependency_graph, energy, explain,
+    dependency_graph, energy, energy_plan, explain,
     grant::{self, AccessState},
     guest_grant,
     ha::{self, HaConfig, Inventory, Link, LinkState, LinkStatus, Registry, RegistrySnapshot},
@@ -378,6 +378,14 @@ fn app(state: AppState) -> Router {
         )
         .route("/v1/system/releases", get(list_releases))
         .route("/v1/energy", get(energy_overview))
+        .route(
+            "/v1/energy/tariff",
+            get(energy_tariff).put(set_energy_tariff),
+        )
+        .route(
+            "/v1/energy/plan/preview",
+            axum::routing::post(energy_plan_preview),
+        )
         .route(
             "/v1/credentials/{credential_id}",
             axum::routing::delete(revoke_credential),
@@ -1894,6 +1902,96 @@ async fn energy_overview(
     )
     .map(Json)
     .map_err(map_ledger_error)
+}
+
+type EnergyPlanRefusal = (StatusCode, Json<Value>);
+
+/// Odmietnutie plánu s kódom, aby panel vedel povedať, čo chýba.
+fn energy_plan_refusal(error: energy_plan::PlanError) -> EnergyPlanRefusal {
+    use energy_plan::PlanError;
+    let (status, code) = match &error {
+        PlanError::InvalidTariff(_) => (StatusCode::UNPROCESSABLE_ENTITY, "invalid_tariff"),
+        PlanError::InvalidRequest(_) => (StatusCode::UNPROCESSABLE_ENTITY, "invalid_plan_request"),
+        PlanError::NoTariff => (StatusCode::CONFLICT, "energy_tariff_missing"),
+        PlanError::TimeZoneUnknown => (StatusCode::CONFLICT, "time_zone_unknown"),
+        PlanError::Ledger(_) => {
+            tracing::error!(%error, "energy plan failed");
+            (StatusCode::INTERNAL_SERVER_ERROR, "internal_error")
+        }
+    };
+    let detail = match &error {
+        PlanError::Ledger(_) => None,
+        other => Some(other.to_string()),
+    };
+    (
+        status,
+        Json(serde_json::json!({ "error": code, "detail": detail })),
+    )
+}
+
+/// ELYSIUM-497: tarifa domácnosti. 404, kým ju vlastník nezadá.
+async fn energy_tariff(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<energy_plan::TariffView>, EnergyPlanRefusal> {
+    household_owner(&headers, &state)
+        .await
+        .map_err(|status| (status, Json(Value::Null)))?;
+    let ledger = state.ledger.lock().await;
+    match energy_plan::load(&ledger, &state.household_id).map_err(energy_plan_refusal)? {
+        Some(view) => Ok(Json(view)),
+        None => Err((
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "energy_tariff_missing", "detail": null })),
+        )),
+    }
+}
+
+async fn set_energy_tariff(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(tariff): Json<energy_plan::Tariff>,
+) -> Result<Json<energy_plan::TariffView>, EnergyPlanRefusal> {
+    let caller = household_owner(&headers, &state)
+        .await
+        .map_err(|status| (status, Json(Value::Null)))?;
+    let ledger = state.ledger.lock().await;
+    energy_plan::store(
+        &ledger,
+        &state.household_id,
+        tariff,
+        &caller.actor_id,
+        Utc::now(),
+    )
+    .map(Json)
+    .map_err(energy_plan_refusal)
+}
+
+/// ELYSIUM-497: náhľad plánu na 24 hodín. Nič nezapína ani nevypína.
+async fn energy_plan_preview(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<energy_plan::PreviewRequest>,
+) -> Result<Json<energy_plan::Preview>, EnergyPlanRefusal> {
+    household_owner(&headers, &state)
+        .await
+        .map_err(|status| (status, Json(Value::Null)))?;
+    let devices = state.inventory.devices().await;
+    let readings = state.inventory.energy().await;
+    let rooms = state.ha_registry.snapshot().await;
+    let ledger = state.ledger.lock().await;
+    energy_plan::preview(
+        &ledger,
+        &state.household_id,
+        &request,
+        &devices,
+        &readings,
+        &rooms,
+        &state.sensitive_devices,
+        Utc::now(),
+    )
+    .map(Json)
+    .map_err(energy_plan_refusal)
 }
 
 /// Vlastník domácnosti. Párovanie ani odobranie prístupu nie je nič, čo by mal
@@ -6466,6 +6564,112 @@ mod tests {
         assert!(body["unassigned"].as_array().unwrap().is_empty());
     }
 
+    /// ELYSIUM-497: tarifu a náhľad plánu má iba vlastník; chyby majú kód,
+    /// podľa ktorého panel povie, čo chýba.
+    #[tokio::test]
+    async fn the_energy_tariff_and_plan_preview_are_owner_only_and_explain_refusals() {
+        let mut state = test_state(Some("r".repeat(32)));
+        state.write_token = Some("o".repeat(32));
+        state.member_token = Some("m".repeat(32));
+        state.sensitive_devices = Arc::new(vec!["ha:switch.boiler".to_owned()]);
+        state.inventory = Inventory::with(vec![pilot_light("ha:switch.boiler", "Bojler")]);
+        let owner = "o".repeat(32);
+        let member = "m".repeat(32);
+        let tariff = serde_json::json!({
+            "currency": "EUR",
+            "periods": [
+                {"name": "nízka", "price_per_kwh": 0.1, "days": [1,2,3,4,5,6,7], "from": "22:00", "to": "06:00"},
+                {"name": "vysoká", "price_per_kwh": 0.2, "days": [1,2,3,4,5,6,7], "from": "06:00", "to": "22:00"}
+            ]
+        });
+        let plan = serde_json::json!({"devices": [{"device_id": "ha:switch.boiler", "run_hours_per_day": 3}]});
+
+        for (method, path, body) in [
+            ("GET", "/v1/energy/tariff", None),
+            ("PUT", "/v1/energy/tariff", Some(tariff.to_string())),
+            ("POST", "/v1/energy/plan/preview", Some(plan.to_string())),
+        ] {
+            let (status, _) = call(state.clone(), method, path, Some(&member), body).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{method} {path}");
+        }
+
+        let (status, body) = call(
+            state.clone(),
+            "GET",
+            "/v1/energy/tariff",
+            Some(&owner),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(body["error"], "energy_tariff_missing");
+        let (status, body) = call(
+            state.clone(),
+            "POST",
+            "/v1/energy/plan/preview",
+            Some(&owner),
+            Some(plan.to_string()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(body["error"], "energy_tariff_missing");
+
+        let mut overlapping = tariff.clone();
+        overlapping["periods"][1]["from"] = "05:00".into();
+        let (status, body) = call(
+            state.clone(),
+            "PUT",
+            "/v1/energy/tariff",
+            Some(&owner),
+            Some(overlapping.to_string()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(body["error"], "invalid_tariff");
+
+        let (status, body) = call(
+            state.clone(),
+            "PUT",
+            "/v1/energy/tariff",
+            Some(&owner),
+            Some(tariff.to_string()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["priced_hours"], 168);
+        assert_eq!(body["complete"], true);
+
+        // Časové pásmo HA ešte nie je známe, takže hodiny tarify sa nedajú čítať.
+        let (status, body) = call(
+            state.clone(),
+            "POST",
+            "/v1/energy/plan/preview",
+            Some(&owner),
+            Some(plan.to_string()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(body["error"], "time_zone_unknown");
+
+        state.ha_registry = Registry::with(RegistrySnapshot {
+            time_zone: Some("Europe/Bratislava".to_owned()),
+            ..Default::default()
+        });
+        let (status, body) = call(
+            state,
+            "POST",
+            "/v1/energy/plan/preview",
+            Some(&owner),
+            Some(plan.to_string()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["preview"], true);
+        assert_eq!(body["time_zone"], "Europe/Bratislava");
+        assert_eq!(body["devices"][0]["status"], "excluded");
+        assert_eq!(body["devices"][0]["reason"], "safety_critical");
+    }
+
     /// ELYSIUM-483: audit vydaní vidí iba vlastník a nesie verziu, schému a
     /// hranicu návratu tohto binára.
     #[tokio::test]
@@ -6672,6 +6876,7 @@ mod tests {
     fn pilot_rooms() -> RegistrySnapshot {
         RegistrySnapshot {
             location_name: Some("Doma".to_owned()),
+            time_zone: None,
             areas: vec![
                 ha::Area {
                     area_id: "ha:living_room".to_owned(),

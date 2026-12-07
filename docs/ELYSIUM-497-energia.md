@@ -1,4 +1,8 @@
-# ELYSIUM-497: energetický plán, krok 1 – meranie spotreby
+# ELYSIUM-497: energetický plán
+
+Krok 1 je meranie spotreby, krok 2 tarifa a náhľad plánu. Krok 3, vyhodnotenie plánu na skutočnej spotrebe, ešte nie je.
+
+## Krok 1: meranie spotreby
 
 Akceptácia 497 žiada tri veci:
 - plán je najprv náhľad,
@@ -46,15 +50,65 @@ Ak má zariadenie počítadlo energie, je v zozname senzorov prvé a spotreba sa
 
 Citlivé zariadenia (`sensitive_devices` v nastaveniach app) majú `safety_critical: true`. Plán ich nikdy automaticky neobmedzí.
 
-## Ďalšie kroky 497
+## Krok 2: tarifa a náhľad plánu
 
-1. **Tarifa:** ceny po hodinách a dňoch, ktoré zadá vlastník, napríklad dvojtarifa. Genesis nebude sťahovať ceny z cudzej služby.
-2. **Náhľad plánu:**
-   - posun alebo obmedzenie zariadení do lacnejších hodín iba v hraniciach schválených pravidiel a komfortu, ktorý určí vlastník;
-   - citlivé zariadenia sa vynechajú s dôvodom;
-   - odhad úspory z nameranej spotreby, s neistotou podľa pokrytia.
-3. **Vyhodnotenie:** po schválení plánu porovná skutočnú spotrebu pred plánom a po ňom s tým istým `coverage`.
+### Tarifa
+
+Ceny zadáva vlastník (`PUT /v1/energy/tariff`, `GET` ju vráti). Genesis ich nesťahuje z cudzej služby. Príklad dvojtarify:
+
+```json
+{
+  "currency": "EUR",
+  "periods": [
+    {"name": "nízka", "price_per_kwh": 0.10, "days": [1,2,3,4,5,6,7], "from": "22:00", "to": "06:00"},
+    {"name": "vysoká", "price_per_kwh": 0.20, "days": [1,2,3,4,5,6,7], "from": "06:00", "to": "22:00"}
+  ]
+}
+```
+
+Pravidlá tarify:
+- Hodiny sú celé (`HH:00`) a v **miestnom čase domácnosti**. Časové pásmo sa berie z konfigurácie HA, takže letný a zimný čas posúvajú hodiny správne.
+- Dni sú 1 (pondelok) až 7 (nedeľa) a označujú deň začiatku pásma. Pásmo `22:00`–`06:00` v pondelok pokrýva aj utorňajšie ráno.
+- Prekrývajúce sa pásma sa odmietnu (422 `invalid_tariff`). Tá istá hodina by mala dve ceny a plán by náhodne vybral jednu.
+- Hodina bez pásma ostane bez ceny a plán ju nepoužije. Odpoveď hovorí `priced_hours` zo 168 a `complete`.
+
+### Náhľad plánu
+
+`POST /v1/energy/plan/preview` (iba vlastník) s výberom zariadení:
+
+```json
+{"devices": [{"device_id": "ha:switch.boiler", "run_hours_per_day": 3, "allowed_from": "20:00", "allowed_to": "07:00"}]}
+```
+
+`run_hours_per_day` je komfort: koľko hodín denne musí zariadenie bežať. Voliteľné okno určuje, kedy smie bežať. Náhľad vyberie na najbližších 24 hodín najlacnejšie hodiny v okne. **Nič nezapína ani nevypína** (`preview: true`).
+
+| Výsledok | Kedy |
+| --- | --- |
+| `excluded` / `safety_critical` | citlivé zariadenie. **Neobmedzí sa nikdy**, ani keď ho vlastník vyberie. |
+| `excluded` / `not_controllable` | zariadenie nie je v inventári alebo sa nedá ovládať |
+| `excluded` / `not_measured` | nemá meranie. Úspora bez merania by bola sľub, ktorý sa nedá vyhodnotiť. |
+| `excluded` / `not_enough_priced_hours` | okno má menej hodín s cenou, než zariadenie potrebuje |
+| `planned` | hodiny (`slots`), výkon za behu, plánovaná energia a cena za deň, porovnanie a úspora |
+
+**Úspora** sa počíta na **tej istej energii**, ktorá sa iba presunie do iných hodín:
+
+`úspora = plánovaná kWh × (priemerná cena, za akú zariadenie odoberalo za posledných 7 dní − priemerná cena vybraných hodín)`
+
+Plán nesľubuje, že zariadenie spotrebuje menej. Výkon za behu je priemer vzoriek výkonu aspoň 10 W (`power_samples`). Bez senzora výkonu sa berie denná spotreba z počítadla delená hodinami behu (`energy_counter`).
+
+**Istota** (`confidence`):
+- `measured`: meranie pokrýva aspoň polovicu týždňa, aspoň 90 % nameranej energie má cenu podľa tarify a výkon je z aspoň 12 bežiacich vzoriek;
+- `low`: niečo z toho chýba;
+- `none`: nie je s čím porovnať.
+
+Pri porovnaní (`baseline`) je `coverage` aj `priced_share`.
+
+Kódy chýb: 409 `energy_tariff_missing` (tarifa nie je), 409 `time_zone_unknown` (HA ešte neposlalo časové pásmo), 422 `invalid_plan_request`.
+
+## Krok 3: vyhodnotenie (ďalej)
+
+Po tom, čo plán začne naozaj riadiť zariadenia, porovná skutočnú spotrebu a cenu pred plánom a po ňom s rovnakým `coverage`. Patrí k tomu aj spúšťanie plánu cez schválené pravidlá. Dnešné triggery sú jednorazové, takže denný plán potrebuje opakovaný časový trigger.
 
 ## Čo nie je overené
 
-Senzory z konkrétnych zásuviek na pilotnom HA Green ani skutočná retencia na jednotke. Overené sú testy v `core/src/energy.rs` a `core/src/ha.rs`.
+Senzory z konkrétnych zásuviek na pilotnom HA Green, skutočná retencia na jednotke ani časové pásmo z konfigurácie Green. Overené sú testy v `core/src/energy.rs`, `core/src/energy_plan.rs` a `core/src/ha.rs`.

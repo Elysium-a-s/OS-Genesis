@@ -5,6 +5,7 @@ pub mod behavior_channel;
 pub mod behavior_decision;
 pub mod dependency_graph;
 pub mod energy;
+pub mod energy_plan;
 pub mod explain;
 pub mod grant;
 pub mod guest_grant;

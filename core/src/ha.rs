@@ -322,6 +322,10 @@ pub struct RegistrySnapshot {
     /// Názov domácnosti z Home Assistanta (`location_name`). Chýba, kým sedenie
     /// nenačíta konfiguráciu; vtedy si ho nikto nemá domýšľať.
     pub location_name: Option<String>,
+    /// Časové pásmo domácnosti z konfigurácie HA (napr. `Europe/Bratislava`).
+    /// Podľa neho sa čítajú hodiny tarify (ELYSIUM-497). V API sa neposiela.
+    #[serde(skip)]
+    pub time_zone: Option<String>,
     pub areas: Vec<Area>,
     /// Genesis `device_id` → `area_id`. Chýbajúci záznam znamená bez
     /// miestnosti, čo je legitímny stav domácnosti, nie chyba.
@@ -863,6 +867,10 @@ fn map_registry(answers: &[Option<Value>; 4], partial: bool) -> RegistrySnapshot
         .get("location_name")
         .and_then(Value::as_str)
         .map(str::to_owned);
+    let time_zone = value(0)
+        .get("time_zone")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
 
     let mut areas = Vec::new();
     for row in rows(1) {
@@ -957,6 +965,7 @@ fn map_registry(answers: &[Option<Value>; 4], partial: bool) -> RegistrySnapshot
 
     RegistrySnapshot {
         location_name,
+        time_zone,
         areas,
         area_of_device,
         source_key_of_device,
@@ -1140,7 +1149,7 @@ mod tests {
     fn a_room_comes_from_the_entity_or_from_its_device() {
         let snapshot = map_registry(
             &[
-                Some(json!({"location_name":"Doma"})),
+                Some(json!({"location_name":"Doma","time_zone":"Europe/Bratislava"})),
                 Some(json!([
                     {"area_id":"living_room","name":"Obývačka"},
                     {"area_id":"bedroom","name":"Spálňa"},
@@ -1166,6 +1175,7 @@ mod tests {
             false,
         );
         assert_eq!(snapshot.location_name.as_deref(), Some("Doma"));
+        assert_eq!(snapshot.time_zone.as_deref(), Some("Europe/Bratislava"));
         assert_eq!(
             snapshot
                 .source_key_of_device
