@@ -174,7 +174,7 @@ void main() {
     expect(find.text('Pripoj sa k domácnosti'), findsOneWidget);
     expect(find.text('Spojenie s Genesis API'), findsOneWidget);
     expect(find.text('Mám párovací kód'), findsOneWidget);
-    expect(find.text('Zariadenia'), findsNothing);
+    expect(find.text('ZARIADENIA'), findsNothing);
     expect(find.text('Vydané identity'), findsNothing);
     expect(tester.takeException(), isNull);
 
@@ -197,15 +197,8 @@ void main() {
     expect(seen.any((request) => request.url.path.endsWith('/v1/me')), isTrue);
     expect(seen.any((request) => request.url.path.endsWith('/v1/inventory')),
         isTrue);
-    await tester.scrollUntilVisible(
-      find.text('Zariadenia'),
-      -200,
-      scrollable: find.byType(Scrollable).first,
-    );
-    await _settle(tester);
-
     expect(find.text('Pripoj sa k domácnosti'), findsNothing);
-    expect(find.text('Zariadenia'), findsOneWidget);
+    expect(find.text('ZARIADENIA'), findsOneWidget);
     expect(find.text('U Kováčov'), findsWidgets);
     expect(find.text('Vydané identity'), findsNothing);
     expect(tester.takeException(), isNull);
