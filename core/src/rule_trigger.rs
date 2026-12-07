@@ -182,6 +182,15 @@ pub fn register(ledger: &Ledger, rule: &RuleTrigger) -> Result<(), LedgerError> 
     Ok(())
 }
 
+/// Stops a rule from firing (ELYSIUM-481: the automation went back to HA).
+/// The approved plan and every past fire stay; only the active trigger goes.
+pub fn deactivate(ledger: &Ledger, household_id: &str, plan_id: &str) -> Result<bool, LedgerError> {
+    Ok(ledger.connection().execute(
+        "DELETE FROM rule_triggers WHERE household_id = ?1 AND plan_id = ?2",
+        params![household_id, plan_id],
+    )? == 1)
+}
+
 /// The active trigger revision of every rule of the household.
 pub fn active_rules(ledger: &Ledger, household_id: &str) -> Result<Vec<RuleTrigger>, LedgerError> {
     active(ledger, household_id)

@@ -1,7 +1,7 @@
-//! ELYSIUM-481, krok 1: náhľad migrácie z Home Assistanta.
+//! ELYSIUM-481: migrácia z Home Assistanta.
 //!
-//! **Iba číta.** Nič nezapíše do Genesis ani do HA, nevypne automatizáciu a
-//! nezaregistruje pravidlo. Ukáže:
+//! Krok 1, náhľad, **iba číta**. Nič nezapíše do Genesis ani do HA, nevypne
+//! automatizáciu a nezaregistruje pravidlo. Ukáže:
 //!
 //! * ktoré entity HA vie Genesis ovládať alebo merať a ktoré nie,
 //! * ktoré ovládateľné entity patria tomu istému zariadeniu v registri HA
@@ -12,20 +12,31 @@
 //!
 //! Preklad je **celý alebo žiadny**. Pravidlo, ktoré by stratilo podmienku,
 //! oneskorenie alebo jas, by robilo niečo iné než automatizácia v HA, preto sa
-//! neponúkne. Presun so schválením a návratom je ďalší krok.
+//! neponúkne.
+//!
+//! Krok 2 je presun s návratom. Presun prebehne, iba keď vlastník potvrdí
+//! odtlačok konfigurácie, ktorú videl v náhľade. Genesis pravidlo schváli
+//! a až potom automatizáciu v HA vypne. Pravidlo nastavuje hodnotu, takže
+//! krátke prekrytie je neškodné; opačné poradie by nechalo okno, v ktorom
+//! nebeží nič. Návrat ide v opačnom poradí: automatizácia sa zapne a až potom
+//! sa spúšťač v Genesis zruší. Schválené pravidlo ostane v histórii.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use chrono::{DateTime, SecondsFormat, Utc};
 use futures_util::{SinkExt, StreamExt};
+use rusqlite::{params, OptionalExtension};
 use serde::Serialize;
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use tokio_tungstenite::{connect_async, tungstenite::Message};
+use uuid::Uuid;
 
 use crate::{
     ha::{Device, HaConfig, RegistrySnapshot},
     identity::Role,
+    ledger::{Ledger, LedgerError},
     rule_plan::{Condition, FailurePolicy, Plan, PlanActor, Step, Trigger},
     rule_portability::{self, PortableRule},
 };
@@ -239,6 +250,10 @@ pub struct AutomationMapping {
     /// ktorá robí to isté.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub duplicate_of: Option<String>,
+    /// Odtlačok konfigurácie. Presun ho žiada späť, takže sa presunie presne
+    /// to, čo vlastník videl, nie automatizácia medzitým zmenená v HA.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fingerprint: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
@@ -267,6 +282,17 @@ pub struct MigrationPreview {
     pub automations_truncated: bool,
     /// Registre HA sa nedali prečítať celé, takže duplicity môžu chýbať.
     pub registry_partial: bool,
+}
+
+/// Odtlačok automatizácie: SHA-256 jej mena a konfigurácie, skrátený na 128
+/// bitov.
+pub fn fingerprint(entity_id: &str, config: &Value) -> String {
+    let digest = Sha256::digest(format!("{entity_id}\n{config}").as_bytes());
+    digest
+        .iter()
+        .take(16)
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
 
 fn domain_of(entity_id: &str) -> &str {
@@ -773,11 +799,32 @@ pub fn preview(
             rule: None,
             missing: Vec::new(),
             duplicate_of: None,
+            fingerprint: automation
+                .config
+                .as_ref()
+                .map(|config| fingerprint(&automation.entity_id, config)),
         };
         let Some(config) = &automation.config else {
             automations.push(mapping);
             continue;
         };
+        // Automatizácie, ktoré si v HA vytvára a maže server Elysium
+        // (strážca reštrikcie, relock). Presun by ich vypol a reštrikcia by
+        // prestala platiť, preto sa nepresúvajú, ani keby sa dali preložiť.
+        if automation.entity_id.starts_with("automation.elysium_")
+            || config["id"]
+                .as_str()
+                .is_some_and(|id| id.starts_with("elysium_"))
+        {
+            mapping.status = "not_importable";
+            mapping.missing.push(Missing {
+                part: "automation".to_owned(),
+                kind: "elysium".to_owned(),
+                reason: "managed_by_elysium",
+            });
+            automations.push(mapping);
+            continue;
+        }
         match translate(automation, config) {
             Err(missing) => {
                 mapping.status = "not_importable";
@@ -869,6 +916,268 @@ pub fn preview(
         automations_truncated: snapshot.truncated,
         registry_partial: registry.partial,
     }
+}
+
+/// Čo sa stalo s automatizáciou v HA po pokuse ju zapnúť alebo vypnúť.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Switch {
+    /// HA potvrdil volanie a automatizácia má nový stav.
+    Applied,
+    /// Volanie do HA nedošlo alebo ho HA odmietol; stav je pôvodný.
+    NotApplied(&'static str),
+    /// Volanie odišlo, ale nový stav sa nedá dokázať.
+    Unknown,
+}
+
+/// Zapnutie alebo vypnutie trvá najviac toľko, potom je výsledok `Unknown`.
+const SWITCH_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Zapne alebo vypne automatizáciu v HA a stav overí novým čítaním.
+pub async fn set_automation(config: &HaConfig, entity_id: &str, enabled: bool) -> Switch {
+    let mut sent = false;
+    let result = tokio::time::timeout(
+        SWITCH_TIMEOUT,
+        switch_session(config, entity_id, enabled, &mut sent),
+    )
+    .await;
+    match result {
+        Ok(outcome) => outcome,
+        // Kým volanie neodišlo, HA sa nezmenil.
+        Err(_) if !sent => Switch::NotApplied("ha_unavailable"),
+        Err(_) => Switch::Unknown,
+    }
+}
+
+async fn switch_session(
+    config: &HaConfig,
+    entity_id: &str,
+    enabled: bool,
+    sent: &mut bool,
+) -> Switch {
+    let Ok((mut socket, _)) = connect_async(&config.websocket_url).await else {
+        return Switch::NotApplied("ha_unavailable");
+    };
+    if !matches!(next_json(&mut socket).await, Ok(message) if message["type"] == "auth_required") {
+        return Switch::NotApplied("ha_unavailable");
+    }
+    if send_json(
+        &mut socket,
+        json!({"type": "auth", "access_token": config.token}),
+    )
+    .await
+    .is_err()
+    {
+        return Switch::NotApplied("ha_unavailable");
+    }
+    if !matches!(next_json(&mut socket).await, Ok(message) if message["type"] == "auth_ok") {
+        return Switch::NotApplied("ha_refused");
+    }
+    let service = if enabled { "turn_on" } else { "turn_off" };
+    if send_json(
+        &mut socket,
+        json!({
+            "id": 2,
+            "type": "call_service",
+            "domain": "automation",
+            "service": service,
+            "target": {"entity_id": entity_id},
+        }),
+    )
+    .await
+    .is_err()
+    {
+        return Switch::NotApplied("ha_unavailable");
+    }
+    *sent = true;
+    loop {
+        let Ok(message) = next_json(&mut socket).await else {
+            return Switch::Unknown;
+        };
+        if message["type"] != "result" || message["id"] != 2 {
+            continue;
+        }
+        if message["success"] != true {
+            return Switch::NotApplied("ha_refused");
+        }
+        break;
+    }
+    if send_json(&mut socket, json!({"id": 3, "type": "get_states"}))
+        .await
+        .is_err()
+    {
+        return Switch::Unknown;
+    }
+    let expected = if enabled { "on" } else { "off" };
+    loop {
+        let Ok(message) = next_json(&mut socket).await else {
+            return Switch::Unknown;
+        };
+        if message["type"] != "result" || message["id"] != 3 {
+            continue;
+        }
+        let state = message["result"].as_array().and_then(|states| {
+            states
+                .iter()
+                .find(|state| state["entity_id"] == entity_id)
+                .and_then(|state| state["state"].as_str())
+        });
+        let _ = socket.close(None).await;
+        return if state == Some(expected) {
+            Switch::Applied
+        } else {
+            Switch::Unknown
+        };
+    }
+}
+
+pub(crate) const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS ha_migrations (
+       move_id TEXT PRIMARY KEY,
+       household_id TEXT NOT NULL,
+       entity_id TEXT NOT NULL,
+       plan_id TEXT NOT NULL,
+       revision INTEGER NOT NULL,
+       fingerprint TEXT NOT NULL,
+       state TEXT NOT NULL,
+       reason TEXT,
+       moved_at TEXT NOT NULL,
+       moved_by TEXT NOT NULL,
+       returned_at TEXT,
+       returned_by TEXT
+     );
+     CREATE UNIQUE INDEX IF NOT EXISTS ha_migrations_one_active
+       ON ha_migrations(household_id, entity_id) WHERE state IN ('moving', 'moved');";
+
+fn stamp(at: DateTime<Utc>) -> String {
+    at.to_rfc3339_opts(SecondsFormat::Secs, true)
+}
+
+/// Presun jednej automatizácie.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Move {
+    pub move_id: String,
+    pub entity_id: String,
+    pub plan_id: String,
+    pub revision: u64,
+    /// `moving` (pravidlo schválené, HA sa ešte nevypol), `moved`,
+    /// `move_failed` (HA sa nevypol a pravidlo sa zrušilo) alebo `returned`.
+    pub state: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    pub moved_at: String,
+    pub moved_by: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub returned_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub returned_by: Option<String>,
+}
+
+fn move_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Move> {
+    Ok(Move {
+        move_id: row.get(0)?,
+        entity_id: row.get(1)?,
+        plan_id: row.get(2)?,
+        revision: row.get::<_, i64>(3)? as u64,
+        state: row.get(4)?,
+        reason: row.get(5)?,
+        moved_at: row.get(6)?,
+        moved_by: row.get(7)?,
+        returned_at: row.get(8)?,
+        returned_by: row.get(9)?,
+    })
+}
+
+const MOVE_COLUMNS: &str = "move_id, entity_id, plan_id, revision, state, reason, moved_at, \
+     moved_by, returned_at, returned_by";
+
+/// Zapíše začiatok presunu, keď je pravidlo schválené a HA ešte nevypnutý.
+#[allow(clippy::too_many_arguments)]
+pub fn begin_move(
+    ledger: &Ledger,
+    household_id: &str,
+    entity_id: &str,
+    plan_id: &str,
+    revision: u64,
+    fingerprint: &str,
+    moved_by: &str,
+    now: DateTime<Utc>,
+) -> Result<String, LedgerError> {
+    let move_id = format!("ha-move:{}", Uuid::new_v4());
+    ledger.connection().execute(
+        "INSERT INTO ha_migrations
+           (move_id, household_id, entity_id, plan_id, revision, fingerprint, state, moved_at, moved_by)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'moving', ?7, ?8)",
+        params![
+            move_id,
+            household_id,
+            entity_id,
+            plan_id,
+            revision as i64,
+            fingerprint,
+            stamp(now),
+            moved_by
+        ],
+    )?;
+    Ok(move_id)
+}
+
+/// Výsledok presunu: `moved` alebo `move_failed`, s dôvodom.
+pub fn settle_move(
+    ledger: &Ledger,
+    move_id: &str,
+    state: &str,
+    reason: Option<&str>,
+) -> Result<(), LedgerError> {
+    ledger.connection().execute(
+        "UPDATE ha_migrations SET state = ?2, reason = ?3 WHERE move_id = ?1",
+        params![move_id, state, reason],
+    )?;
+    Ok(())
+}
+
+/// Automatizácia sa vrátila do HA.
+pub fn settle_return(
+    ledger: &Ledger,
+    move_id: &str,
+    returned_by: &str,
+    now: DateTime<Utc>,
+) -> Result<(), LedgerError> {
+    ledger.connection().execute(
+        "UPDATE ha_migrations SET state = 'returned', reason = NULL, returned_at = ?2, returned_by = ?3
+         WHERE move_id = ?1",
+        params![move_id, stamp(now), returned_by],
+    )?;
+    Ok(())
+}
+
+/// Platný presun automatizácie (`moving` alebo `moved`).
+pub fn active_move(
+    ledger: &Ledger,
+    household_id: &str,
+    entity_id: &str,
+) -> Result<Option<Move>, LedgerError> {
+    Ok(ledger
+        .connection()
+        .query_row(
+            &format!(
+                "SELECT {MOVE_COLUMNS} FROM ha_migrations
+                 WHERE household_id = ?1 AND entity_id = ?2 AND state IN ('moving', 'moved')"
+            ),
+            params![household_id, entity_id],
+            move_from_row,
+        )
+        .optional()?)
+}
+
+/// Posledných 200 presunov, najnovší prvý.
+pub fn moves(ledger: &Ledger, household_id: &str) -> Result<Vec<Move>, LedgerError> {
+    let mut statement = ledger.connection().prepare(&format!(
+        "SELECT {MOVE_COLUMNS} FROM ha_migrations WHERE household_id = ?1
+         ORDER BY moved_at DESC, move_id LIMIT 200"
+    ))?;
+    let rows = statement
+        .query_map([household_id], move_from_row)?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
 }
 
 #[cfg(test)]
@@ -1013,6 +1322,14 @@ mod tests {
                 })),
             ),
             automation(
+                "automation.elysium_goal_x",
+                Some(json!({
+                    "id": "elysium_guard_1",
+                    "triggers": [{"trigger": "state", "entity_id": "switch.door", "to": "on"}],
+                    "actions": [{"action": "switch.turn_off", "target": {"entity_id": "switch.door"}}]
+                })),
+            ),
+            automation(
                 "automation.h_registry",
                 Some(json!({
                     "triggers": [{"trigger": "state", "entity_id": "5f2c0e1b9a", "to": "on"}],
@@ -1139,6 +1456,12 @@ mod tests {
         let unreadable = find(&preview, "automation.e_unreadable");
         assert_eq!(unreadable.status, "config_unavailable");
 
+        // Automatizáciu Elysium by šlo preložiť, ale nepresúva sa.
+        let elysium = find(&preview, "automation.elysium_goal_x");
+        assert_eq!(elysium.status, "not_importable");
+        assert_eq!(elysium.missing[0].reason, "managed_by_elysium");
+        assert!(elysium.rule.is_none());
+
         assert_eq!(
             (
                 preview.summary.automations,
@@ -1147,7 +1470,78 @@ mod tests {
                 preview.summary.not_importable,
                 preview.summary.config_unavailable
             ),
-            (8, 1, 2, 4, 1)
+            (9, 1, 2, 5, 1)
+        );
+    }
+
+    #[test]
+    fn a_move_is_recorded_once_and_its_fingerprint_follows_the_config() {
+        let ledger = Ledger::open(":memory:").unwrap();
+        let at = |raw: &str| {
+            DateTime::parse_from_rfc3339(raw)
+                .unwrap()
+                .with_timezone(&Utc)
+        };
+        let config = porch(true);
+        let print = fingerprint("automation.a_porch", &config);
+        assert_eq!(print.len(), 32);
+        assert_eq!(print, fingerprint("automation.a_porch", &config));
+        assert_ne!(print, fingerprint("automation.a_porch", &porch(false)));
+        assert_ne!(print, fingerprint("automation.b_porch", &config));
+
+        let move_id = begin_move(
+            &ledger,
+            HOME,
+            "automation.a_porch",
+            "ha:automation.a_porch",
+            1,
+            &print,
+            "owner",
+            at("2026-12-07T12:00:00Z"),
+        )
+        .unwrap();
+        // Jedna automatizácia nemá dva platné presuny naraz.
+        assert!(begin_move(
+            &ledger,
+            HOME,
+            "automation.a_porch",
+            "ha:automation.a_porch",
+            1,
+            &print,
+            "owner",
+            at("2026-12-07T12:01:00Z"),
+        )
+        .is_err());
+        settle_move(&ledger, &move_id, "moved", None).unwrap();
+        let active = active_move(&ledger, HOME, "automation.a_porch")
+            .unwrap()
+            .unwrap();
+        assert_eq!((active.state.as_str(), active.revision), ("moved", 1));
+
+        settle_return(&ledger, &move_id, "owner", at("2026-12-07T13:00:00Z")).unwrap();
+        assert_eq!(
+            active_move(&ledger, HOME, "automation.a_porch").unwrap(),
+            None
+        );
+        let again = begin_move(
+            &ledger,
+            HOME,
+            "automation.a_porch",
+            "ha:automation.a_porch",
+            1,
+            &print,
+            "owner",
+            at("2026-12-07T14:00:00Z"),
+        )
+        .unwrap();
+        let history = moves(&ledger, HOME).unwrap();
+        assert_eq!(history.len(), 2);
+        assert_eq!(history[0].move_id, again);
+        assert_eq!(history[0].state, "moving");
+        assert_eq!(history[1].state, "returned");
+        assert_eq!(
+            history[1].returned_at.as_deref(),
+            Some("2026-12-07T13:00:00Z")
         );
     }
 
