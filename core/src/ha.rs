@@ -12,32 +12,59 @@ use tokio::sync::{mpsc, RwLock};
 use tokio_tungstenite::{connect_async, tungstenite::Message};
 
 #[derive(Clone)]
-pub struct Inventory(Arc<RwLock<BTreeMap<String, Device>>>);
+pub struct Inventory {
+    devices: Arc<RwLock<BTreeMap<String, Device>>>,
+    /// Senzory výkonu a energie (ELYSIUM-497). Nie sú to zariadenia na
+    /// ovládanie, iba merania, ktoré sa k zariadeniu priradia cez register HA.
+    energy: Arc<RwLock<BTreeMap<String, EnergyReading>>>,
+}
 
 impl Inventory {
     pub fn new() -> Self {
-        Self(Arc::new(RwLock::new(BTreeMap::new())))
+        Self::with(Vec::new())
     }
 
     /// Inventár známy dopredu, bez HA sedenia. Potrebujú to testy API, ktoré
     /// pracujú so zariadeniami bez WebSocket servera; sedenie si inventár plní
     /// samo z `get_states`.
     pub fn with(devices: Vec<Device>) -> Self {
-        Self(Arc::new(RwLock::new(by_device_id(devices))))
+        Self::with_energy(devices, Vec::new())
+    }
+
+    /// To isté ako `with`, aj s meraniami energie.
+    pub fn with_energy(devices: Vec<Device>, readings: Vec<EnergyReading>) -> Self {
+        Self {
+            devices: Arc::new(RwLock::new(by_device_id(devices))),
+            energy: Arc::new(RwLock::new(
+                readings
+                    .into_iter()
+                    .map(|reading| (reading.sensor_id.clone(), reading))
+                    .collect(),
+            )),
+        }
     }
 
     pub async fn devices(&self) -> Vec<Device> {
-        self.0.read().await.values().cloned().collect()
+        self.devices.read().await.values().cloned().collect()
+    }
+
+    /// Posledné merania výkonu a energie.
+    pub async fn energy(&self) -> Vec<EnergyReading> {
+        self.energy.read().await.values().cloned().collect()
     }
 
     async fn replace(&self, states: &[Value]) {
         let mut devices = BTreeMap::new();
+        let mut energy = BTreeMap::new();
         for state in states {
             if let Some(device) = map_state_with_source(state, StateSource::HaSnapshot) {
                 devices.insert(device.device_id.clone(), device);
+            } else if let Some(reading) = map_energy(state) {
+                energy.insert(reading.sensor_id.clone(), reading);
             }
         }
-        *self.0.write().await = devices;
+        *self.devices.write().await = devices;
+        *self.energy.write().await = energy;
     }
 
     async fn apply_event(&self, event: &Value) {
@@ -47,10 +74,24 @@ impl Inventory {
         let Some(entity_id) = data.get("entity_id").and_then(Value::as_str) else {
             return;
         };
+        if entity_id.starts_with("sensor.") {
+            let mut energy = self.energy.write().await;
+            let sensor_id = format!("ha:{entity_id}");
+            match data.get("new_state").and_then(map_energy) {
+                Some(reading) => {
+                    energy.insert(sensor_id, reading);
+                }
+                // Zmazaný senzor alebo taký, čo už nemeria výkon ani energiu.
+                None => {
+                    energy.remove(&sensor_id);
+                }
+            }
+            return;
+        }
         if !supported_entity(entity_id) {
             return;
         }
-        let mut devices = self.0.write().await;
+        let mut devices = self.devices.write().await;
         match data.get("new_state") {
             Some(Value::Null) | None => {
                 devices.remove(&format!("ha:{entity_id}"));
@@ -67,13 +108,19 @@ impl Inventory {
     /// v `ha_command`, ktoré pracujú s pozorovaným stavom bez WebSocket servera.
     #[cfg(test)]
     pub(crate) async fn seed(&self, devices: Vec<Device>) {
-        *self.0.write().await = by_device_id(devices);
+        *self.devices.write().await = by_device_id(devices);
     }
 
     async fn mark_unknown(&self) {
-        for device in self.0.write().await.values_mut() {
+        for device in self.devices.write().await.values_mut() {
             device.availability = Availability::Unknown;
             device.power = None;
+        }
+        // Bez sedenia nie je ani posledné meranie platné. Stará hodnota by sa
+        // inak zapísala ako nová vzorka a spotreba by rástla z ničoho.
+        for reading in self.energy.write().await.values_mut() {
+            reading.availability = Availability::Unknown;
+            reading.value = None;
         }
     }
 }
@@ -122,6 +169,80 @@ pub struct Device {
     pub received_at: String,
     pub state_source: StateSource,
     pub availability: Availability,
+}
+
+/// Čo senzor meria (ELYSIUM-497).
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EnergyKind {
+    /// Okamžitý výkon vo W.
+    Power,
+    /// Energia v kWh, spravidla rastúce počítadlo.
+    Energy,
+}
+
+/// Posledné meranie senzora výkonu alebo energie z Home Assistanta.
+///
+/// Hodnota je prevedená na W alebo kWh. Jednotka, ktorú Genesis nepozná, sa
+/// nemeria vôbec: odhadovať, čo znamená, by bolo horšie než ju nevidieť.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct EnergyReading {
+    pub sensor_id: String,
+    pub name: String,
+    pub kind: EnergyKind,
+    /// W pri výkone, kWh pri energii. `None`, keď senzor hodnotu nemá.
+    pub value: Option<f64>,
+    /// `total` alebo `total_increasing`: rastúce počítadlo, ktoré meria aj
+    /// medzi vzorkami.
+    pub cumulative: bool,
+    pub observed_at: Option<String>,
+    pub availability: Availability,
+}
+
+/// Senzor výkonu alebo energie zo stavu HA, alebo `None`.
+pub(crate) fn map_energy(state: &Value) -> Option<EnergyReading> {
+    let entity_id = state.get("entity_id")?.as_str()?;
+    if !entity_id.starts_with("sensor.") {
+        return None;
+    }
+    let attributes = state.get("attributes")?;
+    let unit = attributes.get("unit_of_measurement")?.as_str()?;
+    let (kind, factor) = match (attributes.get("device_class")?.as_str()?, unit) {
+        ("power", "W") => (EnergyKind::Power, 1.0),
+        ("power", "kW") => (EnergyKind::Power, 1000.0),
+        ("energy", "Wh") => (EnergyKind::Energy, 0.001),
+        ("energy", "kWh") => (EnergyKind::Energy, 1.0),
+        ("energy", "MWh") => (EnergyKind::Energy, 1000.0),
+        _ => return None,
+    };
+    let raw = state.get("state")?.as_str()?;
+    let (value, availability) = match raw {
+        "unavailable" => (None, Availability::Offline),
+        _ => match raw.parse::<f64>() {
+            Ok(number) if number.is_finite() => (Some(number * factor), Availability::Online),
+            _ => (None, Availability::Unknown),
+        },
+    };
+    let cumulative = matches!(
+        attributes.get("state_class").and_then(Value::as_str),
+        Some("total" | "total_increasing")
+    );
+    Some(EnergyReading {
+        sensor_id: format!("ha:{entity_id}"),
+        name: attributes
+            .get("friendly_name")
+            .and_then(Value::as_str)
+            .unwrap_or(entity_id)
+            .to_owned(),
+        kind,
+        value,
+        cumulative,
+        observed_at: state
+            .get("last_updated")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        availability,
+    })
 }
 
 /// Zmena z HA event streamu. Kontext je potrebný na rozlíšenie vlastného
@@ -210,6 +331,10 @@ pub struct RegistrySnapshot {
     pub source_key_of_device: BTreeMap<String, String>,
     /// HA device registry reference, used only as evidence for a merge proposal.
     pub hardware_ref_of_device: BTreeMap<String, String>,
+    /// Senzor (`ha:sensor.…`) → zariadenie v registri HA. Podľa toho sa meranie
+    /// výkonu priradí k zásuvke, ktorú meria (ELYSIUM-497). V API sa neposiela.
+    #[serde(skip)]
+    pub hardware_ref_of_sensor: BTreeMap<String, String>,
     /// Registre sa nepodarilo prečítať celé. Stáva sa to, keď token nepatrí
     /// administrátorovi: `config/*_registry/list` vtedy skončí neúspechom.
     /// Inventár a povely fungujú ďalej, len bez miestností — a panel to má
@@ -774,10 +899,22 @@ fn map_registry(answers: &[Option<Value>; 4], partial: bool) -> RegistrySnapshot
     let mut area_of_device = BTreeMap::new();
     let mut source_key_of_device = BTreeMap::new();
     let mut hardware_ref_of_device = BTreeMap::new();
+    let mut hardware_ref_of_sensor = BTreeMap::new();
     for row in rows(3) {
         let Some(entity_id) = row.get("entity_id").and_then(Value::as_str) else {
             continue;
         };
+        if entity_id.starts_with("sensor.") {
+            if let Some(hardware_ref) = row
+                .get("device_id")
+                .and_then(Value::as_str)
+                .filter(|value| !value.is_empty())
+            {
+                hardware_ref_of_sensor
+                    .insert(format!("ha:{entity_id}"), format!("ha:{hardware_ref}"));
+            }
+            continue;
+        }
         if !supported_entity(entity_id) {
             continue;
         }
@@ -824,6 +961,7 @@ fn map_registry(answers: &[Option<Value>; 4], partial: bool) -> RegistrySnapshot
         area_of_device,
         source_key_of_device,
         hardware_ref_of_device,
+        hardware_ref_of_sensor,
         partial,
     }
 }
@@ -845,6 +983,86 @@ mod tests {
         assert_eq!(unknown.power, None);
         assert_eq!(unknown.availability, Availability::Offline);
         assert!(map_state(&json!({"entity_id":"sensor.temperature","state":"20"})).is_none());
+    }
+
+    /// ELYSIUM-497: výkon a energia sa prevedú na W a kWh; neznáma jednotka
+    /// alebo iný druh senzora sa nemeria vôbec.
+    #[test]
+    fn maps_power_and_energy_sensors_and_ignores_the_rest() {
+        let sensor = |device_class: &str, unit: &str, state: &str| {
+            map_energy(&json!({
+                "entity_id": "sensor.plug",
+                "state": state,
+                "attributes": {
+                    "device_class": device_class,
+                    "unit_of_measurement": unit,
+                    "state_class": if device_class == "energy" { "total_increasing" } else { "measurement" },
+                    "friendly_name": "Zásuvka"
+                }
+            }))
+        };
+        let watts = sensor("power", "kW", "1.5").unwrap();
+        assert_eq!(watts.kind, EnergyKind::Power);
+        assert_eq!(watts.value, Some(1500.0));
+        assert!(!watts.cumulative);
+        let kwh = sensor("energy", "Wh", "2500").unwrap();
+        assert_eq!(kwh.kind, EnergyKind::Energy);
+        assert_eq!(kwh.value, Some(2.5));
+        assert!(kwh.cumulative);
+        assert_eq!(kwh.name, "Zásuvka");
+
+        let offline = sensor("power", "W", "unavailable").unwrap();
+        assert_eq!(
+            (offline.value, offline.availability),
+            (None, Availability::Offline)
+        );
+        let garbage = sensor("power", "W", "NaN").unwrap();
+        assert_eq!(
+            (garbage.value, garbage.availability),
+            (None, Availability::Unknown)
+        );
+
+        assert!(sensor("power", "BTU/h", "1").is_none(), "unknown unit");
+        assert!(sensor("temperature", "°C", "21").is_none());
+        assert!(map_energy(&json!({"entity_id": "switch.plug", "state": "on"})).is_none());
+    }
+
+    #[tokio::test]
+    async fn energy_readings_follow_snapshot_events_and_a_lost_session() {
+        let inventory = Inventory::new();
+        let power = |state: &str| {
+            json!({
+                "entity_id": "sensor.plug_power",
+                "state": state,
+                "attributes": {"device_class": "power", "unit_of_measurement": "W"}
+            })
+        };
+        inventory
+            .replace(&[
+                json!({"entity_id": "switch.plug", "state": "on"}),
+                power("40"),
+            ])
+            .await;
+        assert_eq!(
+            inventory.devices().await.len(),
+            1,
+            "a sensor is not a device"
+        );
+        assert_eq!(inventory.energy().await[0].value, Some(40.0));
+
+        let event = |new_state: Value| json!({"event": {"data": {"entity_id": "sensor.plug_power", "new_state": new_state}}});
+        inventory.apply_event(&event(power("55"))).await;
+        assert_eq!(inventory.energy().await[0].value, Some(55.0));
+
+        inventory.mark_unknown().await;
+        let lost = &inventory.energy().await[0];
+        assert_eq!(
+            (lost.value, &lost.availability),
+            (None, &Availability::Unknown)
+        );
+
+        inventory.apply_event(&event(Value::Null)).await;
+        assert!(inventory.energy().await.is_empty());
     }
 
     #[test]
@@ -937,6 +1155,8 @@ mod tests {
                     {"entity_id":"switch.plug","device_id":"dev-1"},
                     // Doména, ktorú Genesis neovláda, do inventára nepatrí.
                     {"entity_id":"sensor.temperature","area_id":"bedroom"},
+                    // Senzor tej istej zásuvky: podľa zariadenia sa priradí meranie.
+                    {"entity_id":"sensor.plug_power","device_id":"dev-1"},
                     // Miestnosť, ktorú register nepozná, sa nedá pomenovať.
                     {"entity_id":"light.hall","area_id":"nowhere"},
                     // Bez miestnosti je legitímny stav.
@@ -960,6 +1180,14 @@ mod tests {
                 .map(String::as_str),
             Some("ha:dev-1")
         );
+        assert_eq!(
+            snapshot
+                .hardware_ref_of_sensor
+                .get("ha:sensor.plug_power")
+                .map(String::as_str),
+            Some("ha:dev-1")
+        );
+        assert!(!snapshot.area_of_device.contains_key("ha:sensor.plug_power"));
         // Zoradené podľa názvu, nie podľa poradia z registra.
         assert_eq!(
             snapshot.areas,

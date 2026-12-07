@@ -131,6 +131,10 @@ jobs:
           done
           curl --fail --silent http://127.0.0.1:18765/health
           test -s "$RUNNER_TEMP/genesis-data/genesis-ledger.sqlite3"
+          # ELYSIUM-497: spotreba je iba pre vlastníka; bez HA je prázdna, nie chyba.
+          test "$(curl --silent --output /dev/null --write-out '%{http_code}' --header 'Authorization: Bearer abcdefghijklmnopqrstuvwxyz012345' http://127.0.0.1:18765/v1/energy)" = 403
+          curl --fail --silent --header 'Authorization: Bearer ABCDEFGHIJKLMNOPQRSTUVWXYZ012345' http://127.0.0.1:18765/v1/energy \
+            | jq -e '.devices == [] and .unassigned == [] and .retention_days == 35' >/dev/null
           # Reštart tej istej verzie do auditu nepíše nič.
           curl --fail --silent --header 'Authorization: Bearer ABCDEFGHIJKLMNOPQRSTUVWXYZ012345' http://127.0.0.1:18765/v1/system/releases \
             | jq -e '(.events | length) == 1' >/dev/null

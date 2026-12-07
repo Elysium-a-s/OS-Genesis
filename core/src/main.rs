@@ -20,7 +20,7 @@ use genesis_core::{
     adapter_health, alerts, backup,
     behavior_channel::{self, BehaviorChannel, SignedRequest},
     behavior_decision::{BehaviorDecision, Operation},
-    dependency_graph, explain,
+    dependency_graph, energy, explain,
     grant::{self, AccessState},
     guest_grant,
     ha::{self, HaConfig, Inventory, Link, LinkState, LinkStatus, Registry, RegistrySnapshot},
@@ -377,6 +377,7 @@ fn app(state: AppState) -> Router {
             axum::routing::post(create_backup).get(list_backups),
         )
         .route("/v1/system/releases", get(list_releases))
+        .route("/v1/energy", get(energy_overview))
         .route(
             "/v1/credentials/{credential_id}",
             axum::routing::delete(revoke_credential),
@@ -1871,6 +1872,30 @@ async fn list_releases(
         })
 }
 
+/// ELYSIUM-497: spotreba podľa zariadení a to, nakoľko jej možno veriť.
+///
+/// Iba vlastník: priebeh spotreby prezrádza, kedy je niekto doma.
+async fn energy_overview(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<energy::Overview>, StatusCode> {
+    household_owner(&headers, &state).await?;
+    let devices = state.inventory.devices().await;
+    let readings = state.inventory.energy().await;
+    let rooms = state.ha_registry.snapshot().await;
+    let ledger = state.ledger.lock().await;
+    energy::overview(
+        &ledger,
+        &devices,
+        &readings,
+        &rooms,
+        &state.sensitive_devices,
+        Utc::now(),
+    )
+    .map(Json)
+    .map_err(map_ledger_error)
+}
+
 /// Vlastník domácnosti. Párovanie ani odobranie prístupu nie je nič, čo by mal
 /// robiť člen, hosť alebo služba.
 async fn household_owner(headers: &HeaderMap, state: &AppState) -> Result<Principal, StatusCode> {
@@ -3044,6 +3069,26 @@ async fn privacy_retention_sweeper(ledger: Arc<Mutex<Ledger>>) {
     }
 }
 
+/// ELYSIUM-497: každých päť minút uloží vzorku senzorov výkonu a energie a
+/// zmaže tie, ktorým uplynula retencia.
+async fn energy_sampler(ledger: Arc<Mutex<Ledger>>, inventory: Inventory) {
+    let mut ticker = tokio::time::interval(Duration::from_secs(energy::SAMPLE_EVERY_SECONDS));
+    loop {
+        ticker.tick().await;
+        let readings = inventory.energy().await;
+        let ledger = ledger.lock().await;
+        let now = Utc::now();
+        if !readings.is_empty() {
+            if let Err(error) = energy::record(&ledger, &readings, now) {
+                tracing::warn!(%error, "energy sample was not stored");
+            }
+        }
+        if let Err(error) = energy::purge(&ledger, now) {
+            tracing::warn!(%error, "energy retention cleanup failed");
+        }
+    }
+}
+
 async fn rule_trigger_sweeper(ledger: Arc<Mutex<Ledger>>, household_id: String) {
     let mut ticker = tokio::time::interval(RECONCILE_TICK);
     loop {
@@ -3486,6 +3531,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let inventory = Inventory::new();
     tokio::spawn(privacy_retention_sweeper(Arc::clone(&ledger)));
+    tokio::spawn(energy_sampler(Arc::clone(&ledger), inventory.clone()));
     tokio::spawn(rule_trigger_sweeper(
         Arc::clone(&ledger),
         config.household_id.clone(),
@@ -6364,6 +6410,62 @@ mod tests {
         std::fs::remove_dir_all(directory).unwrap();
     }
 
+    /// ELYSIUM-497: spotrebu vidí iba vlastník a senzor sa priradí zariadeniu,
+    /// ktoré meria; citlivé zariadenie je označené.
+    #[tokio::test]
+    async fn the_energy_overview_is_owner_only_and_joins_sensors_to_devices() {
+        let mut state = test_state(Some("r".repeat(32)));
+        state.write_token = Some("o".repeat(32));
+        state.member_token = Some("m".repeat(32));
+        state.sensitive_devices = Arc::new(vec!["ha:switch.boiler".to_owned()]);
+        state.inventory = Inventory::with_energy(
+            vec![pilot_light("ha:switch.boiler", "Bojler")],
+            vec![ha::EnergyReading {
+                sensor_id: "ha:sensor.boiler_power".to_owned(),
+                name: "Bojler výkon".to_owned(),
+                kind: ha::EnergyKind::Power,
+                value: Some(2000.0),
+                cumulative: false,
+                observed_at: None,
+                availability: ha::Availability::Online,
+            }],
+        );
+        let mut rooms = RegistrySnapshot::default();
+        rooms
+            .hardware_ref_of_device
+            .insert("ha:switch.boiler".to_owned(), "ha:hw-boiler".to_owned());
+        rooms.hardware_ref_of_sensor.insert(
+            "ha:sensor.boiler_power".to_owned(),
+            "ha:hw-boiler".to_owned(),
+        );
+        state.ha_registry = Registry::with(rooms);
+
+        assert_eq!(
+            call(state.clone(), "GET", "/v1/energy", None, None).await.0,
+            StatusCode::UNAUTHORIZED
+        );
+        for token in ["m".repeat(32), "r".repeat(32)] {
+            assert_eq!(
+                call(state.clone(), "GET", "/v1/energy", Some(&token), None)
+                    .await
+                    .0,
+                StatusCode::FORBIDDEN
+            );
+        }
+        let owner = "o".repeat(32);
+        let (status, body) = call(state, "GET", "/v1/energy", Some(&owner), None).await;
+        assert_eq!(status, StatusCode::OK);
+        let boiler = &body["devices"][0];
+        assert_eq!(boiler["device_id"], "ha:switch.boiler");
+        assert_eq!(boiler["safety_critical"], true);
+        assert_eq!(boiler["sensors"][0]["sensor"]["value"], 2000.0);
+        // Bez vzoriek žiadne číslo, iba priznaná nulová pokrytosť.
+        assert_eq!(boiler["sensors"][0]["last_24h"]["kwh"], Value::Null);
+        assert_eq!(boiler["sensors"][0]["last_24h"]["coverage"], 0.0);
+        assert_eq!(body["retention_days"], energy::RETENTION_DAYS);
+        assert!(body["unassigned"].as_array().unwrap().is_empty());
+    }
+
     /// ELYSIUM-483: audit vydaní vidí iba vlastník a nesie verziu, schému a
     /// hranicu návratu tohto binára.
     #[tokio::test]
@@ -6586,6 +6688,7 @@ mod tests {
                 .collect(),
             source_key_of_device: Default::default(),
             hardware_ref_of_device: Default::default(),
+            hardware_ref_of_sensor: Default::default(),
             partial: false,
         }
     }

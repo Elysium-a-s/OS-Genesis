@@ -76,6 +76,8 @@ na `0.1.8` je stále cez tento snímok podľa ELYSIUM-352, lebo `0.1.8` hranicu
 návratu nepozná. Do `run.sh` pribudla premenná `GENESIS_RESTORE_BACKUP` (iba
 keď je voľba nastavená) a obraz nastavuje `GENESIS_APP_VERSION`. Publikovanie
 obrazu ani inštalácia na HA Green nie sú dôkazom fyzického PASS.
+`0.1.9` je publikovaná (`sha256:31c404b4…`, tá istá ako nemenná
+`sha-15d047c`). Je teda stiahnuteľná, ale na skutočnom Green neoverená.
 
 Pri `0.1.5` som znova prešiel, čo core číta z prostredia a čo mu app nastavuje. Tentoraz nič tmavé nepribudlo: jediná premenná, ktorú `run.sh` nenastavuje, je `GENESIS_LOG` — úroveň logovania s funkčným predvolením, teda ladenie, nie funkcia. Vystavená ako možnosť app nie je a tento release ju nepridáva.
 

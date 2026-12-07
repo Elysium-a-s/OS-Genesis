@@ -518,6 +518,8 @@ Obnovu robí prevádzkovateľ pri zastavenej službe; Genesis ju úmyselne nevie
 
 Od schémy 13 ju core vie urobiť **pri štarte**, ešte pred otvorením databázy, cez `GENESIS_RESTORE_BACKUP`. To isté platí pre snímok pred migráciou a pre prevzatie novšej databázy podľa jej `downgrade_floor` (`core/src/upgrade.rs`, [ELYSIUM-483](../docs/ELYSIUM-483-aktualizacia.md)). `GET /v1/backup` vracia pri každej zálohe aj `name` a `kind` (`manual`, `pre_update`, `replaced`, `before_downgrade`).
 
+`GET /v1/energy` (iba owner, ELYSIUM-497) vracia spotrebu ovládateľných zariadení za 24 hodín a 7 dní zo senzorov výkonu a energie HA. Pri každom čísle je pokrytie obdobia a metóda; chýbajúce meranie je `null`, nie nula. Vzorky sa ukladajú každých päť minút a mažú po 35 dňoch. Podrobnosti sú v [docs/ELYSIUM-497-energia.md](../docs/ELYSIUM-497-energia.md).
+
 `GET /v1/system/releases` (iba owner) vracia `app_version`, `schema_version`, `downgrade_floor` a posledných 50 udalostí štartu: `installed`, `first_recorded`, `updated`, `rolled_back`, `migrated`, `downgraded`, `restored` a `restore_skipped`. Reštart tej istej verzie nepíše nič.
 
 Databáza si pamätá verziu schémy v `PRAGMA user_version`. Aktualizácia si schému doplní pri otvorení a nič nemaže. **Staršia verzia novšiu databázu odmietne otvoriť** namiesto toho, aby pracovala s obsahom, o ktorom nevie — rollback preto znamená obnoviť zálohu spravenú pred aktualizáciou.

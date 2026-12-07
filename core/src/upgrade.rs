@@ -49,7 +49,12 @@ use crate::ledger::{Ledger, LedgerError, SCHEMA_VERSION};
 /// alebo citlivé zariadenie), hranica sa zvýši na novú verziu. Predvolene je
 /// rovná `SCHEMA_VERSION`, takže zabudnúť znamená zakázať návrat, nie povoliť
 /// nebezpečný.
-pub const DOWNGRADE_FLOOR: i64 = SCHEMA_VERSION;
+///
+/// Schéma 14 (ELYSIUM-497) pridáva iba vzorky spotreby. Binár so schémou 13
+/// ich pri návrate zahodí a nič, čo stráži prístup, tým nestratí, preto
+/// hranica ostáva na 13.
+pub const DOWNGRADE_FLOOR: i64 = 13;
+const _: () = assert!(DOWNGRADE_FLOOR <= SCHEMA_VERSION);
 
 /// Koľko snímok pred migráciou sa nechá. Zálohy vlastníka sa nemažú nikdy.
 const KEEP_PRE_UPDATE: usize = 5;
