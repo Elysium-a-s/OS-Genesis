@@ -135,6 +135,49 @@ class _GenesisHomeState extends State<GenesisHome> {
   /// nereaguje, vyzerá rozbito.
   String? _reconciling;
   String? _reconcileNotice;
+  int _identityGeneration = 0;
+
+  void _clearIdentityData() {
+    _identityGeneration++;
+    _principal = null;
+    _inventory = null;
+    _mergeProposals = [];
+    _mergeError = null;
+    _dependencyGraph = null;
+    _dependencyError = null;
+    _diagnostics = null;
+    _diagnosticsError = null;
+    _credentials = [];
+    _commands = [];
+    _ledgerError = null;
+    _grants = [];
+    _grantsError = null;
+    _spokenOutcome = null;
+    _voiceAudit = [];
+    _voiceAuditError = null;
+    _voiceError = null;
+    _backups = [];
+    _backupsError = null;
+    _backupNotice = null;
+    _issuedCode = null;
+    _lastCommand = null;
+    _commandMessage = null;
+  }
+
+  Future<void> _signOut() async {
+    setState(() {
+      _clearIdentityData();
+      _accessToken.clear();
+      _accessNotice = 'Odhlásené. Na opätovné pripojenie zadaj token alebo párovací kód.';
+    });
+    await _tokenStore.clear();
+  }
+
+  void _manualTokenChanged() {
+    setState(_clearIdentityData);
+    // The previously paired identity must not reappear after an app restart.
+    _tokenStore.clear();
+  }
 
   @override
   void initState() {
@@ -150,8 +193,10 @@ class _GenesisHomeState extends State<GenesisHome> {
   /// Token z úložiska. Bez neho by člen po obnovení stránky o prístup prišiel a
   /// nový kód mu nemá kto vydať — párovací kód sa dá uplatniť práve raz.
   Future<void> _restoreToken() async {
+    final generation = _identityGeneration;
     final stored = await _tokenStore.read();
-    if (!mounted || stored == null || stored.isEmpty) return;
+    if (!mounted || generation != _identityGeneration ||
+        stored == null || stored.isEmpty) return;
     setState(() => _accessToken.text = stored);
     await _refreshDevices();
   }
@@ -165,25 +210,8 @@ class _GenesisHomeState extends State<GenesisHome> {
     await _tokenStore.clear();
     if (!mounted) return;
     setState(() {
-      _principal = null;
-      _inventory = null;
-      _mergeProposals = [];
-      _mergeError = null;
-      _dependencyGraph = null;
-      _dependencyError = null;
-      _diagnostics = null;
-      _credentials = [];
-      _commands = [];
-      _grants = [];
-      _grantsError = null;
+      _clearIdentityData();
       _reconcileNotice = null;
-      _spokenOutcome = null;
-      _voiceAudit = [];
-      _voiceAuditError = null;
-      _voiceError = null;
-      _backups = [];
-      _backupsError = null;
-      _backupNotice = null;
       _accessToken.clear();
       _accessNotice =
           'Prístup bol odobraný alebo vypršal. Požiadaj vlastníka o nový párovací kód.';
@@ -218,6 +246,7 @@ class _GenesisHomeState extends State<GenesisHome> {
   }
 
   Future<void> _refreshDevices() async {
+    var generation = _identityGeneration;
     final base = _baseUrl();
     if (base == null || _accessToken.text.isEmpty) {
       setState(() => _inventoryError = 'Zadajte adresu a prístupový token.');
@@ -226,9 +255,18 @@ class _GenesisHomeState extends State<GenesisHome> {
     try {
       final api = GenesisApi(baseUrl: base, client: _client);
       final principal = await api.me(_accessToken.text);
+      if (!mounted || generation != _identityGeneration) return;
       final inventory = await api.inventory(_accessToken.text);
+      if (!mounted || generation != _identityGeneration) return;
       if (mounted) {
         setState(() {
+          if (_principal != null &&
+              (_principal!.actorId != principal.actorId ||
+               _principal!.householdId != principal.householdId ||
+               _principal!.role != principal.role)) {
+            _clearIdentityData();
+            generation = _identityGeneration;
+          }
           _principal = principal;
           _inventory = inventory;
           _inventoryError = null;
@@ -238,17 +276,22 @@ class _GenesisHomeState extends State<GenesisHome> {
       }
       if (principal.role == 'owner') {
         await _refreshMergeProposals(api);
+        if (generation != _identityGeneration) return;
         await _refreshDependencies(api);
+        if (generation != _identityGeneration) return;
         await _refreshCredentials();
+        if (generation != _identityGeneration) return;
         await _refreshBackups();
       } else if (mounted) {
         setState(() { _mergeProposals = []; _mergeError = null;
           _dependencyGraph = null; _dependencyError = null; });
       }
     } on GenesisUnauthorized {
+      if (generation != _identityGeneration) return;
       await _accessWasRefused();
       return;
     } catch (_) {
+      if (generation != _identityGeneration) return;
       if (mounted) {
         setState(() {
           _principal = null;
@@ -257,27 +300,36 @@ class _GenesisHomeState extends State<GenesisHome> {
         });
       }
     }
+    if (generation != _identityGeneration) return;
     await _refreshOverview();
   }
 
   Future<void> _refreshMergeProposals(GenesisApi api) async {
+    final generation = _identityGeneration;
     try {
       final proposals = await api.deviceIdentityProposals(_accessToken.text);
+      if (generation != _identityGeneration) return;
       if (mounted) setState(() { _mergeProposals = proposals; _mergeError = null; });
     } on GenesisUnauthorized {
+      if (generation != _identityGeneration) return;
       await _accessWasRefused();
     } catch (_) {
+      if (generation != _identityGeneration) return;
       if (mounted) setState(() { _mergeProposals = []; _mergeError = 'Návrhy zlúčenia sa nepodarilo načítať.'; });
     }
   }
 
   Future<void> _refreshDependencies(GenesisApi api) async {
+    final generation = _identityGeneration;
     try {
       final graph = await api.dependencies(_accessToken.text);
+      if (generation != _identityGeneration) return;
       if (mounted) setState(() { _dependencyGraph = graph; _dependencyError = null; });
     } on GenesisUnauthorized {
+      if (generation != _identityGeneration) return;
       await _accessWasRefused();
     } catch (_) {
+      if (generation != _identityGeneration) return;
       if (mounted) setState(() { _dependencyGraph = null;
         _dependencyError = 'Väzby domácnosti sa nepodarilo načítať.'; });
     }
@@ -379,11 +431,13 @@ class _GenesisHomeState extends State<GenesisHome> {
   /// práve vtedy sú najviac na niečo, pretože povedia, či jednotka nevidí k
   /// Home Assistantovi alebo či zlyhalo niečo iné.
   Future<void> _refreshOverview() async {
+    final generation = _identityGeneration;
     final base = _baseUrl();
     if (base == null || _accessToken.text.isEmpty) return;
     final api = GenesisApi(baseUrl: base, client: _client);
     try {
       final diagnostics = await api.diagnostics(_accessToken.text);
+      if (generation != _identityGeneration) return;
       if (mounted) {
         setState(() {
           _diagnostics = diagnostics;
@@ -391,9 +445,11 @@ class _GenesisHomeState extends State<GenesisHome> {
         });
       }
     } on GenesisUnauthorized {
+      if (generation != _identityGeneration) return;
       await _accessWasRefused();
       return;
     } catch (_) {
+      if (generation != _identityGeneration) return;
       if (mounted) {
         setState(() {
           _diagnostics = null;
@@ -404,6 +460,7 @@ class _GenesisHomeState extends State<GenesisHome> {
     }
     try {
       final commands = await api.commands(_accessToken.text);
+      if (generation != _identityGeneration) return;
       if (mounted) {
         setState(() {
           _commands = commands;
@@ -411,6 +468,7 @@ class _GenesisHomeState extends State<GenesisHome> {
         });
       }
     } catch (_) {
+      if (generation != _identityGeneration) return;
       // Prázdny zoznam by tvrdil, že povely nie sú. Nevieme to — vieme len, že
       // sa nedali prečítať.
       if (mounted) {
@@ -420,15 +478,19 @@ class _GenesisHomeState extends State<GenesisHome> {
         });
       }
     }
+    if (generation != _identityGeneration) return;
     await _refreshAccess(api);
+    if (generation != _identityGeneration) return;
     await _refreshVoiceAudit(api);
   }
 
   /// Audit hlasových rozhodnutí. Číta ho každá rola — kto v domácnosti žije, má
   /// vedieť, čo tu hlas urobil, aj keď to nebol on.
   Future<void> _refreshVoiceAudit(GenesisApi api) async {
+    final generation = _identityGeneration;
     try {
       final trail = await api.voiceAudit(_accessToken.text);
+      if (generation != _identityGeneration) return;
       if (mounted) {
         setState(() {
           _voiceAudit = trail;
@@ -436,8 +498,10 @@ class _GenesisHomeState extends State<GenesisHome> {
         });
       }
     } on GenesisUnauthorized {
+      if (generation != _identityGeneration) return;
       await _accessWasRefused();
     } catch (_) {
+      if (generation != _identityGeneration) return;
       if (mounted) {
         setState(() {
           _voiceAudit = [];
@@ -451,8 +515,10 @@ class _GenesisHomeState extends State<GenesisHome> {
   /// Časové prístupy. Číta to každá rola — kto v domácnosti žije, má vedieť, že
   /// sa mu niečo zamyká samo.
   Future<void> _refreshAccess(GenesisApi api) async {
+    final generation = _identityGeneration;
     try {
       final grants = await api.access(_accessToken.text);
+      if (generation != _identityGeneration) return;
       if (mounted) {
         setState(() {
           _grants = grants;
@@ -460,8 +526,10 @@ class _GenesisHomeState extends State<GenesisHome> {
         });
       }
     } on GenesisUnauthorized {
+      if (generation != _identityGeneration) return;
       await _accessWasRefused();
     } catch (_) {
+      if (generation != _identityGeneration) return;
       // Prázdny zoznam by tvrdil, že žiadny časový prístup nie je otvorený.
       // Nevieme to — a práve tu by to bola tá najhoršia nepravda.
       if (mounted) {
@@ -1062,11 +1130,13 @@ class _GenesisHomeState extends State<GenesisHome> {
 
   /// Zálohy. Číta ich iba vlastník, takže sa načítajú až keď je rola známa.
   Future<void> _refreshBackups() async {
+    final generation = _identityGeneration;
     final base = _baseUrl();
     if (base == null || _accessToken.text.isEmpty) return;
     try {
       final api = GenesisApi(baseUrl: base, client: _client);
       final found = await api.backups(_accessToken.text);
+      if (generation != _identityGeneration) return;
       if (mounted) {
         setState(() {
           _backups = found;
@@ -1075,8 +1145,10 @@ class _GenesisHomeState extends State<GenesisHome> {
         });
       }
     } on GenesisUnauthorized {
+      if (generation != _identityGeneration) return;
       await _accessWasRefused();
     } catch (error) {
+      if (generation != _identityGeneration) return;
       if (mounted) {
         setState(() {
           _backups = [];
@@ -1873,11 +1945,13 @@ class _GenesisHomeState extends State<GenesisHome> {
   /// Vydané identity domácnosti. Vidí ich iba vlastník, takže sa načítajú až
   /// keď je rola známa.
   Future<void> _refreshCredentials() async {
+    final generation = _identityGeneration;
     final base = _baseUrl();
     if (base == null || _accessToken.text.isEmpty) return;
     try {
       final api = GenesisApi(baseUrl: base, client: _client);
       final credentials = await api.credentials(_accessToken.text);
+      if (generation != _identityGeneration) return;
       if (mounted) {
         setState(() {
           _credentials = credentials;
@@ -1885,8 +1959,10 @@ class _GenesisHomeState extends State<GenesisHome> {
         });
       }
     } on GenesisUnauthorized {
+      if (generation != _identityGeneration) return;
       await _accessWasRefused();
     } catch (_) {
+      if (generation != _identityGeneration) return;
       if (mounted) {
         setState(() {
           _credentials = [];
@@ -2075,6 +2151,14 @@ class _GenesisHomeState extends State<GenesisHome> {
               'Tvoja rola je ${_principal!.role}.',
               style: theme.textTheme.bodyMedium,
             ),
+          ),
+          const SizedBox(height: 12),
+        ],
+        if (_accessToken.text.isNotEmpty) ...[
+          OutlinedButton.icon(
+            onPressed: _signOut,
+            icon: const Icon(Icons.logout),
+            label: const Text('Odhlásiť sa'),
           ),
           const SizedBox(height: 12),
         ],
@@ -2560,10 +2644,7 @@ class _GenesisHomeState extends State<GenesisHome> {
                 obscureText: true,
                 style: theme.textTheme.bodyLarge,
                 decoration: const InputDecoration(labelText: 'Prístupový token'),
-                onChanged: (_) => setState(() {
-                  _principal = null;
-                  _inventory = null;
-                }),
+                onChanged: (_) => _manualTokenChanged(),
               ),
               const SizedBox(height: 16),
               Wrap(spacing: 12, runSpacing: 12, children: [
