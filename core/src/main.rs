@@ -8270,10 +8270,8 @@ mod tests {
             .into_iter()
             .find(|device| device.device_id == device_id)
             .unwrap();
-        outage
-            .inventory
-            .seed(vec![local, pilot_light("ha:light.living", "HA light")])
-            .await;
+        let ha_light = pilot_light("ha:light.living", "HA light");
+        outage.inventory = Inventory::with(vec![local, ha_light]);
         let (status, command) = call(
             outage,
             "POST",
