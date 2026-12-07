@@ -305,7 +305,7 @@ class _GenesisHomeState extends State<GenesisHome> {
         });
       }
       if (principal.role == 'owner' || principal.role == 'member') {
-        await _restorePersonalView(principal, inventory);
+        unawaited(_restorePersonalView(principal, inventory));
       }
       if (generation != _identityGeneration) return;
       if (principal.role == 'owner') {
@@ -440,7 +440,7 @@ class _GenesisHomeState extends State<GenesisHome> {
       );
     } catch (_) {
       // An unavailable local preference store must not hide the household.
-      _personalViewIdentity = null;
+      if (_personalViewIdentity == identity) _personalViewIdentity = null;
       return;
     }
     if (!mounted || generation != _identityGeneration ||
