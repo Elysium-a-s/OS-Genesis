@@ -5,8 +5,11 @@
 `GET /v1/contracts/1.0/devices` vracia po autorizácii pole správ `device`
 podľa `contracts/v1/message.schema.json`. Každá správa nesie `schema_version`,
 `kind` a `household_id`; neposiela polia panelového inventára mimo schémy.
+`GET /v1/contracts/1.0/capabilities` vracia k týmto zariadeniam v1
+`capability` správy. Súčasný inventár má boolean `power` schopnosť; výstup
+nesie jej skutočnú zapisovateľnosť.
 Pôvodné `GET /v1/devices` a `GET /v1/inventory` zostávajú API pre panel.
-Ostatné typy správ v1 zatiaľ nemajú živý transport. Tento endpoint nepovažuje
+Ostatné typy správ v1 zatiaľ nemajú živý transport. Tento výstup nepovažuje
 posledný pozorovaný stav za potvrdenie povelu; dostupnosť zariadenia ostáva
 samostatným poľom.
 
