@@ -32,7 +32,7 @@ use genesis_core::{
     rule_portability::{self, PortableRule},
     rule_simulation,
     rule_trigger::{self, RuleTrigger, Trigger},
-    support_access, voice, voice_memory, voice_session,
+    support_access, upgrade, voice, voice_memory, voice_session,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -53,6 +53,10 @@ struct Config {
     household_id: String,
     sensitive_devices: Vec<String>,
     backup_dir: Option<PathBuf>,
+    /// Meno zálohy, ktorou sa má pri štarte nahradiť nepoužiteľná databáza.
+    restore_backup: Option<String>,
+    /// Verzia app z obrazu (`GENESIS_APP_VERSION`), inak verzia crate.
+    app_version: String,
     panel_dir: Option<PathBuf>,
     panel_index: Option<Arc<String>>,
 }
@@ -106,6 +110,15 @@ impl Config {
         config.backup_dir = env::var_os("GENESIS_BACKUP_DIR")
             .filter(|value| !value.is_empty())
             .map(PathBuf::from);
+        config.restore_backup = env::var("GENESIS_RESTORE_BACKUP")
+            .ok()
+            .filter(|value| !value.is_empty());
+        if let Some(version) = env::var("GENESIS_APP_VERSION")
+            .ok()
+            .filter(|value| !value.is_empty())
+        {
+            config.app_version = version;
+        }
         config.sensitive_devices = parse_sensitive_devices(
             env::var("GENESIS_SENSITIVE_DEVICES")
                 .unwrap_or_default()
@@ -170,6 +183,8 @@ impl Config {
             household_id: "pilot-home".to_owned(),
             sensitive_devices: Vec::new(),
             backup_dir: None,
+            restore_backup: None,
+            app_version: env!("CARGO_PKG_VERSION").to_owned(),
             panel_dir: None,
             panel_index: None,
         })
@@ -216,6 +231,7 @@ struct AppState {
     household_id: String,
     sensitive_devices: Arc<Vec<String>>,
     backup_dir: Option<Arc<PathBuf>>,
+    app_version: Arc<str>,
     panel_dir: Option<PathBuf>,
     panel_index: Option<Arc<String>>,
     ledger: Arc<Mutex<Ledger>>,
@@ -360,6 +376,7 @@ fn app(state: AppState) -> Router {
             "/v1/backup",
             axum::routing::post(create_backup).get(list_backups),
         )
+        .route("/v1/system/releases", get(list_releases))
         .route(
             "/v1/credentials/{credential_id}",
             axum::routing::delete(revoke_credential),
@@ -1834,6 +1851,24 @@ async fn list_backups(
         tracing::error!(%error, "reading the backup listing failed");
         StatusCode::INTERNAL_SERVER_ERROR
     })
+}
+
+/// ELYSIUM-483: ktorá verzia beží a čo sa pri štartoch dialo s databázou.
+///
+/// Snímky pred migráciou, návraty na staršiu verziu a obnovy zo zálohy sú
+/// v jednom zozname. Vidí ho iba vlastník, rovnako ako zálohy.
+async fn list_releases(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<upgrade::Releases>, StatusCode> {
+    household_owner(&headers, &state).await?;
+    let ledger = state.ledger.lock().await;
+    upgrade::releases(&ledger, &state.app_version)
+        .map(Json)
+        .map_err(|error| {
+            tracing::error!(%error, "reading the release audit failed");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })
 }
 
 /// Vlastník domácnosti. Párovanie ani odobranie prístupu nie je nič, čo by mal
@@ -3377,11 +3412,43 @@ async fn reconcile_sweeper(config: HaConfig, inventory: Inventory, ledger: Arc<M
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let config = Config::from_env()?;
-    let ledger = Arc::new(Mutex::new(Ledger::open(&config.ledger_path)?));
     tracing_subscriber::fmt()
         .json()
         .with_env_filter(config.log_filter)
         .init();
+
+    // ELYSIUM-483: pred otvorením ledgeru snímok pred migráciou, návrat zo
+    // novšej schémy alebo obnova nepoužiteľnej databázy. Čo z toho sa nedá
+    // urobiť bezpečne, zastaví štart a databáza ostane nedotknutá.
+    let prepared = upgrade::prepare(&upgrade::Options {
+        ledger_path: &config.ledger_path,
+        backup_dir: config.backup_dir.as_deref(),
+        restore_backup: config.restore_backup.as_deref(),
+        household_id: &config.household_id,
+        now: Utc::now(),
+    })
+    .inspect_err(|error| tracing::error!(%error, "the database was not opened"))?;
+    let mut opened = Ledger::open(&config.ledger_path)?;
+    for event in upgrade::record_start(&mut opened, &prepared, &config.app_version, Utc::now())? {
+        match event.event.as_str() {
+            "restored" | "downgraded" | "rolled_back" | "restore_skipped" => tracing::warn!(
+                event = %event.event,
+                app_version = %event.app_version,
+                previous = ?event.previous_app_version,
+                artifact = ?event.artifact,
+                detail = %event.detail,
+                "database start event"
+            ),
+            _ => tracing::info!(
+                event = %event.event,
+                app_version = %event.app_version,
+                previous = ?event.previous_app_version,
+                artifact = ?event.artifact,
+                "database start event"
+            ),
+        }
+    }
+    let ledger = Arc::new(Mutex::new(opened));
 
     // Po štarte nie je nič na ceste: prerušené povely sa priznajú ako neznáme a
     // grant sa radšej považuje za otvorený, než by zostal bez zámku. Beží to aj
@@ -3468,6 +3535,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         household_id: config.household_id,
         sensitive_devices: Arc::new(config.sensitive_devices),
         backup_dir: config.backup_dir.map(Arc::new),
+        app_version: Arc::from(config.app_version.as_str()),
         panel_dir: config.panel_dir,
         panel_index: config.panel_index,
         ledger,
@@ -3519,6 +3587,7 @@ mod tests {
             household_id: "pilot-home".to_owned(),
             sensitive_devices: Arc::new(Vec::new()),
             backup_dir: None,
+            app_version: Arc::from("0.0.0-test"),
             panel_dir: None,
             panel_index: None,
             ledger: Arc::new(Mutex::new(Ledger::open(":memory:").unwrap())),
@@ -6289,6 +6358,54 @@ mod tests {
         // Záloha nie je len súbor — je to databáza, ktorú sa dá otvoriť.
         assert!(Ledger::open(written["path"].as_str().unwrap()).is_ok());
         std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    /// ELYSIUM-483: audit vydaní vidí iba vlastník a nesie verziu, schému a
+    /// hranicu návratu tohto binára.
+    #[tokio::test]
+    async fn the_release_audit_is_owner_only() {
+        let mut state = test_state(Some("r".repeat(32)));
+        state.write_token = Some("o".repeat(32));
+        state.member_token = Some("m".repeat(32));
+        state.guest_token = Some("g".repeat(32));
+        {
+            let mut ledger = state.ledger.lock().await;
+            upgrade::record_start(
+                &mut ledger,
+                &upgrade::Prepared::default(),
+                "0.0.0-test",
+                Utc::now(),
+            )
+            .unwrap();
+        }
+
+        assert_eq!(
+            call(state.clone(), "GET", "/v1/system/releases", None, None)
+                .await
+                .0,
+            StatusCode::UNAUTHORIZED
+        );
+        for token in ["m".repeat(32), "g".repeat(32), "r".repeat(32)] {
+            assert_eq!(
+                call(
+                    state.clone(),
+                    "GET",
+                    "/v1/system/releases",
+                    Some(&token),
+                    None
+                )
+                .await
+                .0,
+                StatusCode::FORBIDDEN
+            );
+        }
+        let owner = "o".repeat(32);
+        let (status, body) = call(state, "GET", "/v1/system/releases", Some(&owner), None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["app_version"], "0.0.0-test");
+        assert_eq!(body["schema_version"], genesis_core::ledger::SCHEMA_VERSION);
+        assert_eq!(body["downgrade_floor"], upgrade::DOWNGRADE_FLOOR);
+        assert_eq!(body["events"][0]["event"], "installed");
     }
 
     /// Prehľad záloh má tú istú rolu ako ich vytvorenie, a prázdny zoznam sa

@@ -20,9 +20,29 @@ use crate::ledger::{Ledger, LedgerError};
 /// Kde a aká záloha vznikla.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Backup {
+    /// Meno súboru. Toto meno sa zadáva do obnovy (`GENESIS_RESTORE_BACKUP`).
+    pub name: String,
     pub path: String,
     pub bytes: u64,
     pub at: String,
+    pub kind: Kind,
+    /// Schéma, z ktorej snímok alebo odložená databáza pochádza.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub schema_version: Option<i64>,
+}
+
+/// Ako záloha vznikla (ELYSIUM-483).
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Kind {
+    /// `POST /v1/backup` vlastníka.
+    Manual,
+    /// Snímok, ktorý core spravil sám pred migráciou schémy.
+    PreUpdate,
+    /// Nepoužiteľná databáza odložená pri obnove zo zálohy.
+    Replaced,
+    /// Novšia databáza odložená pri návrate na starší binár.
+    BeforeDowngrade,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -56,17 +76,20 @@ pub fn write(ledger: &Ledger, directory: &Path, now: DateTime<Utc>) -> Result<Ba
         .execute("VACUUM INTO ?1", [path.to_string_lossy().as_ref()])?;
     let bytes = fs::metadata(&path)?.len();
     Ok(Backup {
+        name: file_name(&at),
         path: path.to_string_lossy().into_owned(),
         bytes,
         at,
+        kind: Kind::Manual,
+        schema_version: None,
     })
 }
 
 /// Koľko záloh prehľad vráti. Odpoveď nesmie rásť bez hranice.
 pub const LIST_LIMIT: usize = 50;
 
-const PREFIX: &str = "genesis-ledger-";
-const SUFFIX: &str = ".sqlite3";
+pub(crate) const PREFIX: &str = "genesis-ledger-";
+pub(crate) const SUFFIX: &str = ".sqlite3";
 
 /// Meno súboru zálohy pre daný okamih.
 ///
@@ -83,8 +106,39 @@ fn file_name(at: &str) -> String {
 /// dátum, ktorý spojovníky nesie legitímne. Čo sa nedá prečítať ako RFC 3339, sa
 /// zahodí: cudzí súbor v priečinku nie je záloha a hlásiť ho ako zálohu by bolo
 /// horšie než ho nevidieť.
+#[cfg(test)]
 fn moment_from(name: &str) -> Option<String> {
+    let (stem, _, _) = parse(name)?;
+    Some(stem)
+}
+
+/// Okamih, druh a schéma z mena súboru, alebo `None`, keď to záloha Genesis nie je.
+///
+/// Snímky a odložené databázy z ELYSIUM-483 majú pred časom druh a pri snímke
+/// pred migráciou aj schému (`pre-update-v12-…`), aby sa dali rozlíšiť bez
+/// otvárania súboru.
+fn parse(name: &str) -> Option<(String, Kind, Option<i64>)> {
     let stem = name.strip_prefix(PREFIX)?.strip_suffix(SUFFIX)?;
+    let versioned = |rest: &str| -> Option<(i64, String)> {
+        let rest = rest.strip_prefix('v')?;
+        let (schema, stem) = rest.split_once('-')?;
+        Some((schema.parse().ok()?, stem.to_owned()))
+    };
+    let (kind, schema, stem) = if let Some(rest) = stem.strip_prefix("pre-update-") {
+        let (schema, stem) = versioned(rest)?;
+        (Kind::PreUpdate, Some(schema), stem)
+    } else if let Some(rest) = stem.strip_prefix("before-downgrade-") {
+        let (schema, stem) = versioned(rest)?;
+        (Kind::BeforeDowngrade, Some(schema), stem)
+    } else if let Some(rest) = stem.strip_prefix("replaced-") {
+        (Kind::Replaced, None, rest.to_owned())
+    } else {
+        (Kind::Manual, None, stem.to_owned())
+    };
+    Some((moment_of(&stem)?, kind, schema))
+}
+
+fn moment_of(stem: &str) -> Option<String> {
     let (date, time) = stem.split_once('T')?;
     let at = format!("{date}T{}", time.replace('-', ":"));
     DateTime::parse_from_rfc3339(&at).ok()?;
@@ -111,13 +165,19 @@ pub fn list(directory: &Path) -> Result<Vec<Backup>, BackupError> {
             continue;
         }
         let name = entry.file_name();
-        let Some(at) = name.to_str().and_then(moment_from) else {
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let Some((at, kind, schema_version)) = parse(name) else {
             continue;
         };
         found.push(Backup {
+            name: name.to_owned(),
             path: entry.path().to_string_lossy().into_owned(),
             bytes: entry.metadata()?.len(),
             at,
+            kind,
+            schema_version,
         });
     }
     // Mená majú rovnaký tvar a pevnú dĺžku, takže reťazcové zoradenie je
@@ -278,6 +338,34 @@ mod tests {
         assert!(found[0].bytes > 0);
         // Čas v prehľade je ten, ktorý zápis vrátil.
         assert_eq!(found[1].bytes, first.bytes);
+        assert_eq!(
+            found[0].name,
+            "genesis-ledger-2026-09-30T09-00-00.000Z.sqlite3"
+        );
+        assert!(found.iter().all(|backup| backup.kind == Kind::Manual));
+
+        // ELYSIUM-483: snímok pred migráciou a odložené databázy sú v zozname
+        // so svojím druhom, aby ich vlastník vedel obnoviť menom.
+        for name in [
+            "genesis-ledger-pre-update-v12-2026-09-30T10-00-00.000Z.sqlite3",
+            "genesis-ledger-replaced-2026-09-30T11-00-00.000Z.sqlite3",
+            "genesis-ledger-before-downgrade-v14-2026-09-30T12-00-00.000Z.sqlite3",
+            "genesis-ledger-pre-update-vX-2026-09-30T10-00-00.000Z.sqlite3",
+        ] {
+            fs::write(backups.join(name), b"x").unwrap();
+        }
+        let found = list(&backups).unwrap();
+        let kinds: Vec<_> = found.iter().map(|b| (b.kind, b.schema_version)).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                (Kind::BeforeDowngrade, Some(14)),
+                (Kind::Replaced, None),
+                (Kind::PreUpdate, Some(12)),
+                (Kind::Manual, None),
+                (Kind::Manual, None),
+            ]
+        );
 
         drop(ledger);
         fs::remove_dir_all(&directory).unwrap();

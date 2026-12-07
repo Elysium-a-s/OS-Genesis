@@ -69,7 +69,9 @@ Očakávaná odpoveď: HTTP 200, `Content-Type: application/json`, telo s `statu
 | `GENESIS_GUEST_TOKEN` | nenastavené | Voliteľný guest token s aspoň 32 znakmi. Umožňuje iba čítanie. |
 | `GENESIS_PANEL_DIR` | nenastavené | Voliteľný adresár so zostaveným Flutter web panelom. Musí obsahovať `index.html`; panel sa poskytuje na `/` z rovnakej adresy ako API. |
 | `GENESIS_HOUSEHOLD_ID` | `pilot-home` | Jediná povolená pilotná domácnosť. |
-| `GENESIS_BACKUP_DIR` | nenastavené | Priečinok pre zálohy databázy. Bez neho vracia `POST /v1/backup` 503. V Home Assistant app patrí pod perzistentné `/data`. |
+| `GENESIS_BACKUP_DIR` | nenastavené | Priečinok pre zálohy databázy. Bez neho vracia `POST /v1/backup` 503. V Home Assistant app patrí pod perzistentné `/data`. Snímky pred migráciou a odložené databázy idú sem; bez neho do `genesis-backups` vedľa databázy. |
+| `GENESIS_RESTORE_BACKUP` | nenastavené | Meno súboru zálohy v priečinku záloh, nie cesta. Pri štarte nahradí databázu, ktorá chýba, je poškodená alebo ju tento binár nesmie prevziať. Zdravú neprepíše nikdy. Po obnove sú všetky spárované prístupy zrušené (ELYSIUM-483). |
+| `GENESIS_APP_VERSION` | verzia crate | Verzia app pre audit vydaní; obraz HA app ju nastavuje z `config.yaml`. |
 | `GENESIS_SENSITIVE_DEVICES` | nenastavené | Zoznam `device_id` oddelený čiarkou, ktoré prevádzkovateľ označil za citlivé. Hlasová akcia na nich vyžaduje potvrdenie. Neplatná hodnota zastaví štart. |
 
 Všetky nastavené prístupové tokeny musia byť navzájom odlišné. `GET /v1/me` vráti serverom určenú domácnosť, aktéra, rolu a `can_control_devices`. `POST /v1/commands` vracia guest/service role 403; `household_id` mimo pilotnej domácnosti je zamietnuté. Tokeny z konfigurácie sú **bootstrap tejto jednotky**: jeden na rolu, takže konkrétnych členov v rovnakej role nerozlišujú. Aktérov na osobu vydáva párovanie nižšie. Pri expozícii mimo dôveryhodnej LAN je potrebné TLS a autentifikovaný prístupový kanál.
@@ -513,6 +515,10 @@ Celý stav Genesis je jeden SQLite súbor: povely a ich audit, granty, hlasové 
 Nenastavený `GENESIS_BACKUP_DIR` je 503, nie prázdny zoznam. Prázdny zoznam znamená, že záloha ešte nebola; to prvé je stav jednotky, to druhé stav domácnosti, a zliať ich by znamenalo tvrdiť, že zálohovanie funguje a nikto ho nepoužil.
 
 Obnovu robí prevádzkovateľ pri zastavenej službe; Genesis ju úmyselne nevie spustiť sám, pretože podsunúť si súbor pod otvoreným spojením je cesta k poškodeniu.
+
+Od schémy 13 ju core vie urobiť **pri štarte**, ešte pred otvorením databázy, cez `GENESIS_RESTORE_BACKUP`. To isté platí pre snímok pred migráciou a pre prevzatie novšej databázy podľa jej `downgrade_floor` (`core/src/upgrade.rs`, [ELYSIUM-483](../docs/ELYSIUM-483-aktualizacia.md)). `GET /v1/backup` vracia pri každej zálohe aj `name` a `kind` (`manual`, `pre_update`, `replaced`, `before_downgrade`).
+
+`GET /v1/system/releases` (iba owner) vracia `app_version`, `schema_version`, `downgrade_floor` a posledných 50 udalostí štartu: `installed`, `first_recorded`, `updated`, `rolled_back`, `migrated`, `downgraded`, `restored` a `restore_skipped`. Reštart tej istej verzie nepíše nič.
 
 Databáza si pamätá verziu schémy v `PRAGMA user_version`. Aktualizácia si schému doplní pri otvorení a nič nemaže. **Staršia verzia novšiu databázu odmietne otvoriť** namiesto toho, aby pracovala s obsahom, o ktorom nevie — rollback preto znamená obnoviť zálohu spravenú pred aktualizáciou.
 

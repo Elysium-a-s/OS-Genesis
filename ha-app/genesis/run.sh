@@ -36,6 +36,7 @@ sensitive_devices="$(jq -r '.sensitive_devices // empty' /data/options.json)"
 behavior_key_id="$(jq -r '.behavior_key_id // empty' /data/options.json)"
 behavior_secret="$(jq -r '.behavior_secret // empty' /data/options.json)"
 central_unit_id="$(jq -r '.central_unit_id // empty' /data/options.json)"
+restore_backup="$(jq -r '.restore_backup // empty' /data/options.json)"
 
 # Polovične nastavený kanál je chyba, nie vypnutý kanál: niekto ho zapnúť chcel.
 # Core to pri štarte tiež odmietne, ale povedať to menom možnosti v app je
@@ -81,7 +82,12 @@ fi
 if [ -n "$central_unit_id" ]; then
   export GENESIS_CENTRAL_UNIT_ID="$central_unit_id"
 fi
+# Meno zálohy z /data/backups. Core ňou nahradí iba databázu, ktorá chýba, je
+# poškodená alebo ju tento binár nesmie prevziať; zdravú neprepíše nikdy.
+if [ -n "$restore_backup" ]; then
+  export GENESIS_RESTORE_BACKUP="$restore_backup"
+fi
 unset SUPERVISOR_TOKEN read_token write_token member_token guest_token \
-  sensitive_devices behavior_key_id behavior_secret central_unit_id
+  sensitive_devices behavior_key_id behavior_secret central_unit_id restore_backup
 
 exec /usr/local/bin/genesis-core

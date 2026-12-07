@@ -16,6 +16,9 @@ RUN cd core && cargo build --release --target aarch64-unknown-linux-gnu
 FROM debian:bookworm-slim
 
 ARG BUILD_VERSION=0.1.0
+# Verzia app pre audit vydaní (ELYSIUM-483): core ju porovná s tou, ktorá
+# bežala naposledy, a zapíše aktualizáciu alebo návrat.
+ENV GENESIS_APP_VERSION="${BUILD_VERSION}"
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates jq \
     && rm -rf /var/lib/apt/lists/*

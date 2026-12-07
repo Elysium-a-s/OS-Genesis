@@ -60,11 +60,15 @@ Schéma v8 pridáva trvalé záznamy o vydaných proaktívnych návrhoch pre 24-
 
 Schéma v9 pridáva hosťovské oprávnenia na vybrané zariadenia a audit ich zmien a odmietnutí. Rollback na v8 vyžaduje zálohu pred aktualizáciou.
 
+Schéma v13 pridáva audit vydaní a hranicu návratu (ELYSIUM-483). Od nej si core pred každou migráciou sám urobí snímok do priečinka záloh a bez neho migráciu nespustí. Podrobnosti sú v [ELYSIUM-483](ELYSIUM-483-aktualizacia.md).
+
 ## Rollback
 
 Staršia verzia **odmietne otvoriť novšiu databázu** a skončí chybou `the database was written by a newer Genesis`. Je to zámer: keby sa spustila, pracovala by s obsahom, o ktorom nevie, a to je presne spôsob, ako sa stratia aktívne pravidlá — tichým prepísaním alebo ignorovaním.
 
 Rollback preto znamená: zastaviť službu, obnoviť zálohu spravenú **pred** aktualizáciou, a spustiť staršiu verziu. Bez tej zálohy sa rollback nedá urobiť bezpečne.
+
+Od schémy 13 (ELYSIUM-483) to platí iba pre návrat cez hranicu, ktorú novšia verzia nepovolila. Keď ju povolí (`downgrade_floor`), starší binár novšiu databázu prevezme sám a novšiu odloží ako dôkaz. Zálohu pred aktualizáciou si core od schémy 13 robí sám. Obnovu poškodenej databázy vie spraviť pri štarte cez `GENESIS_RESTORE_BACKUP`; ručný postup vyššie ostáva pre verzie bez tejto voľby.
 
 Zábrana platí od schémy verzie 1 dopredu. Databázu, ktorá vznikla pred jej zavedením, má nulu a staršie verzie ju otvoria — pre tento jeden krok naspäť zábrana neplatí.
 

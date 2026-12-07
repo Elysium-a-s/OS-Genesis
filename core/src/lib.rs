@@ -22,6 +22,7 @@ pub mod rule_portability;
 pub mod rule_simulation;
 pub mod rule_trigger;
 pub mod support_access;
+pub mod upgrade;
 pub mod voice;
 pub mod voice_memory;
 pub mod voice_session;
