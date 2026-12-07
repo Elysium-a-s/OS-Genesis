@@ -280,6 +280,7 @@ fn app(state: AppState) -> Router {
         .route("/v1/me", get(me))
         .route("/v1/devices", get(devices))
         .route("/v1/contracts/1.0/devices", get(contract_devices))
+        .route("/v1/contracts/1.0/capabilities", get(contract_capabilities))
         .route("/v1/devices/{device_id}/explanation", get(explain_device))
         .route("/v1/timeline", get(timeline))
         .route("/v1/inventory", get(inventory))
@@ -562,9 +563,9 @@ fn contract_v1_id(value: &str) -> bool {
             .bytes()
             .next()
             .is_some_and(|byte| byte.is_ascii_alphanumeric())
-        && value.bytes().all(|byte| {
-            byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b':' | b'-')
-        })
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b':' | b'-'))
 }
 
 fn contract_v1_text(value: &str, max_chars: usize) -> bool {
@@ -601,6 +602,54 @@ async fn contract_devices(
                 provider: view.device.provider,
                 provider_device_ref: view.device.provider_device_ref,
                 availability: view.device.availability,
+            })
+        })
+        .collect::<Option<Vec<_>>>()
+        .ok_or(StatusCode::BAD_GATEWAY)?;
+    Ok(Json(messages))
+}
+
+#[derive(Serialize)]
+struct ContractCapability {
+    schema_version: &'static str,
+    kind: &'static str,
+    household_id: String,
+    device_id: String,
+    capability_id: &'static str,
+    capability_type: &'static str,
+    readable: bool,
+    writable: bool,
+    value_type: &'static str,
+}
+
+async fn contract_capabilities(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<ContractCapability>>, StatusCode> {
+    principal(&headers, &state).await?;
+    let messages = state
+        .inventory
+        .devices()
+        .await
+        .into_iter()
+        .map(|device| {
+            if !contract_v1_id(&state.household_id)
+                || !contract_v1_id(&device.device_id)
+                || !contract_v1_id(device.capability_id)
+                || !contract_v1_text(device.capability_type, 80)
+            {
+                return None;
+            }
+            Some(ContractCapability {
+                schema_version: "1.0",
+                kind: "capability",
+                household_id: state.household_id.clone(),
+                device_id: device.device_id,
+                capability_id: device.capability_id,
+                capability_type: device.capability_type,
+                readable: true,
+                writable: device.writable,
+                value_type: "boolean",
             })
         })
         .collect::<Option<Vec<_>>>()
@@ -4679,8 +4728,7 @@ mod tests {
                 "availability": "online"
             }])
         );
-        let (status, panel_devices) =
-            call(state, "GET", "/v1/devices", Some(&token), None).await;
+        let (status, panel_devices) = call(state, "GET", "/v1/devices", Some(&token), None).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(panel_devices[0]["power"], true);
     }
@@ -4692,8 +4740,56 @@ mod tests {
         state.write_token = Some(token.clone());
         state.inventory = Inventory::with(vec![pilot_light("ha:light.living", &"x".repeat(161))]);
 
-        let (status, _) = call(state, "GET", "/v1/contracts/1.0/devices", Some(&token), None).await;
+        let (status, _) = call(
+            state,
+            "GET",
+            "/v1/contracts/1.0/devices",
+            Some(&token),
+            None,
+        )
+        .await;
         assert_eq!(status, StatusCode::BAD_GATEWAY);
+    }
+
+    #[tokio::test]
+    async fn v1_capabilities_match_the_live_boolean_power_inventory() {
+        let token = "o".repeat(32);
+        let mut state = test_state(None);
+        state.write_token = Some(token.clone());
+        state.inventory = Inventory::with(vec![pilot_light("ha:light.living", "Light")]);
+
+        let (status, _) = call(
+            state.clone(),
+            "GET",
+            "/v1/contracts/1.0/capabilities",
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let (status, messages) = call(
+            state,
+            "GET",
+            "/v1/contracts/1.0/capabilities",
+            Some(&token),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            messages,
+            serde_json::json!([{
+                "schema_version": "1.0",
+                "kind": "capability",
+                "household_id": "pilot-home",
+                "device_id": "ha:light.living",
+                "capability_id": "power",
+                "capability_type": "switch",
+                "readable": true,
+                "writable": true,
+                "value_type": "boolean"
+            }])
+        );
     }
 
     #[tokio::test]
