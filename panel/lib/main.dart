@@ -432,10 +432,17 @@ class _GenesisHomeState extends State<GenesisHome> {
     _personalViewIdentity = identity;
     final generation = _identityGeneration;
     final selectionGeneration = _selectionGeneration;
-    final stored = await _personalViewStore.read(
-      principal.householdId,
-      principal.actorId,
-    );
+    String? stored;
+    try {
+      stored = await _personalViewStore.read(
+        principal.householdId,
+        principal.actorId,
+      );
+    } catch (_) {
+      // An unavailable local preference store must not hide the household.
+      _personalViewIdentity = null;
+      return;
+    }
     if (!mounted || generation != _identityGeneration ||
         _personalViewIdentity != identity) return;
     if (selectionGeneration != _selectionGeneration) return;
@@ -989,13 +996,13 @@ class _GenesisHomeState extends State<GenesisHome> {
                 runSpacing: 8,
                 children: [
                   ChoiceChip(
-                    label: const Text('Všetky miestnosti'),
+                    label: const Text('Úvodná: všetky miestnosti'),
                     selected: _preferredAreaId == null,
                     onSelected: (_) => _setPreferredArea(null),
                   ),
                   for (final area in areas)
                     ChoiceChip(
-                      label: Text(area.name),
+                      label: Text('Úvodná: ${area.name}'),
                       selected: _preferredAreaId == area.areaId,
                       onSelected: (_) => _setPreferredArea(area.areaId),
                     ),

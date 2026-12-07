@@ -261,7 +261,7 @@ void main() {
     expect(find.text('Svetlo kuchyňa'), findsNothing);
     expect(await personal.read('pilot-home', 'ivan'), 'ha:living');
 
-    await _press(tester, find.widgetWithText(ChoiceChip, 'Kuchyňa'));
+    await _press(tester, find.widgetWithText(ChoiceChip, 'Úvodná: Kuchyňa'));
     expect(await personal.read('pilot-home', 'ivan'), 'ha:kitchen');
     expect(find.text('Svetlo obývačka'), findsNothing);
     expect(find.text('Svetlo kuchyňa'), findsOneWidget);
