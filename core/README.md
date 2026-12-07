@@ -1,17 +1,23 @@
 # Genesis core
 
-## Verziovaný výstup zariadení (ELYSIUM-326)
+## Verziovaný kontrakt v1 (ELYSIUM-326)
 
-`GET /v1/contracts/1.0/devices` vracia po autorizácii pole správ `device`
-podľa `contracts/v1/message.schema.json`. Každá správa nesie `schema_version`,
-`kind` a `household_id`; neposiela polia panelového inventára mimo schémy.
-`GET /v1/contracts/1.0/capabilities` vracia k týmto zariadeniam v1
-`capability` správy. Súčasný inventár má boolean `power` schopnosť; výstup
-nesie jej skutočnú zapisovateľnosť.
-Pôvodné `GET /v1/devices` a `GET /v1/inventory` zostávajú API pre panel.
-Ostatné typy správ v1 zatiaľ nemajú živý transport. Tento výstup nepovažuje
-posledný pozorovaný stav za potvrdenie povelu; dostupnosť zariadenia ostáva
-samostatným poľom.
+Všetkých päť typov správ z `contracts/v1/message.schema.json` má živý
+transport. Každá správa nesie `schema_version`, `kind` a `household_id` a
+neposiela polia mimo schémy. Hodnotu, ktorú by schéma odmietla, Genesis
+neodošle napoly: odpovie 502.
+
+| Cesta | Správy |
+| --- | --- |
+| `GET /v1/contracts/1.0/household` | jedna `household`. Meno a časové pásmo sú z konfigurácie HA; kým ich HA nepošle, 503 |
+| `GET /v1/contracts/1.0/devices` | `device` |
+| `GET /v1/contracts/1.0/capabilities` | `capability` s boolean `power` a jej skutočnou zapisovateľnosťou |
+| `GET /v1/contracts/1.0/observations` | `observation` za každú schopnosť: `fresh` (online s hodnotou), `stale` (hodnota, ale zariadenie nie je online), `unknown` (`null`, nikdy domyslené `false`). Časy sú v UTC so `Z` |
+| `GET /v1/contracts/1.0/commands?limit=` | `command` zo snímky ledgeru, najnovší prvý; `requested_at` je prvá udalosť povelu |
+
+Pôvodné `GET /v1/devices`, `GET /v1/inventory` a `GET /v1/commands` zostávajú
+API pre panel. Posledný pozorovaný stav nie je potvrdenie povelu; dostupnosť
+zariadenia ostáva samostatným poľom.
 
 ## Väzby domácnosti (ELYSIUM-496)
 

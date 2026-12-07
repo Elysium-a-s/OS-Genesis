@@ -1,6 +1,16 @@
 # Genesis contracts
 
-This directory defines the first versioned wire contract shared by Genesis core, the Home Assistant adapter, the Flutter panel, and later Elysium integration. The schema defines individual messages. Genesis core exposes authenticated `GET /v1/contracts/1.0/devices` and `GET /v1/contracts/1.0/capabilities`: each array item is a v1 message of the named kind. The other message kinds are not yet exposed through this transport.
+This directory defines the first versioned wire contract shared by Genesis core, the Home Assistant adapter, the Flutter panel, and later Elysium integration. The schema defines individual messages. Genesis core exposes every message kind over authenticated HTTP:
+
+| Route | Returns |
+| --- | --- |
+| `GET /v1/contracts/1.0/household` | one `household` message. Name and time zone come from the Home Assistant configuration; until HA has sent both, the route answers 503 instead of inventing them. |
+| `GET /v1/contracts/1.0/devices` | array of `device` messages |
+| `GET /v1/contracts/1.0/capabilities` | array of `capability` messages |
+| `GET /v1/contracts/1.0/observations` | array of `observation` messages, one per capability in the inventory. `fresh` means online with a value, `stale` a known value of a device that is not online, `unknown` no value (`null`). Timestamps are normalized to UTC with `Z`. `correlation_id` is derived from device, capability, time and value, so the same observation keeps the same ID. |
+| `GET /v1/contracts/1.0/commands?limit=` | array of `command` messages, newest first. `requested_at` is the first ledger event; the append-only history stays in `GET /v1/commands/{id}`. |
+
+Every route emits only schema-defined fields. A value the schema would reject (an identifier outside the pattern, an unparseable time) is answered with 502 rather than sent half-valid.
 
 ## Version 1.0
 
