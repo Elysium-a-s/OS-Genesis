@@ -281,6 +281,9 @@ fn app(state: AppState) -> Router {
         .route("/v1/devices", get(devices))
         .route("/v1/contracts/1.0/devices", get(contract_devices))
         .route("/v1/contracts/1.0/capabilities", get(contract_capabilities))
+        .route("/v1/contracts/1.0/household", get(contract_household))
+        .route("/v1/contracts/1.0/observations", get(contract_observations))
+        .route("/v1/contracts/1.0/commands", get(contract_commands))
         .route("/v1/devices/{device_id}/explanation", get(explain_device))
         .route("/v1/timeline", get(timeline))
         .route("/v1/inventory", get(inventory))
@@ -3266,6 +3269,255 @@ struct CommandPage {
     limit: Option<usize>,
 }
 
+/// A v1 wire `household` message (ELYSIUM-326).
+#[derive(Serialize)]
+struct ContractHousehold {
+    schema_version: &'static str,
+    kind: &'static str,
+    household_id: String,
+    name: String,
+    time_zone: String,
+}
+
+/// The household as a v1 message. Name and time zone come from the Home
+/// Assistant configuration; Genesis does not invent them, so until HA has
+/// sent both the message does not exist yet (503).
+async fn contract_household(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<ContractHousehold>, StatusCode> {
+    principal(&headers, &state).await?;
+    let rooms = state.ha_registry.snapshot().await;
+    let (Some(name), Some(time_zone)) = (rooms.location_name, rooms.time_zone) else {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    };
+    if !contract_v1_id(&state.household_id)
+        || !contract_v1_text(&name, 160)
+        || !contract_v1_text(&time_zone, 100)
+    {
+        return Err(StatusCode::BAD_GATEWAY);
+    }
+    Ok(Json(ContractHousehold {
+        schema_version: "1.0",
+        kind: "household",
+        household_id: state.household_id.clone(),
+        name,
+        time_zone,
+    }))
+}
+
+/// A v1 wire `observation` message: the latest known value of one
+/// capability, with how far it can be trusted.
+#[derive(Serialize)]
+struct ContractObservation {
+    schema_version: &'static str,
+    kind: &'static str,
+    household_id: String,
+    device_id: String,
+    capability_id: &'static str,
+    value: Option<bool>,
+    observed_at: String,
+    received_at: String,
+    quality: &'static str,
+    source: String,
+    correlation_id: String,
+}
+
+/// RFC 3339 in UTC with `Z`, as the v1 schema requires. HA reports offsets
+/// such as `+00:00`; the instant stays the same.
+fn contract_v1_time(raw: &str) -> Option<String> {
+    DateTime::parse_from_rfc3339(raw).ok().map(|at| {
+        at.with_timezone(&Utc)
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+    })
+}
+
+fn state_source_name(source: &ha::StateSource) -> &'static str {
+    match source {
+        ha::StateSource::HaSnapshot => "ha_snapshot",
+        ha::StateSource::HaEvent => "ha_event",
+        ha::StateSource::DeviceSnapshot => "device_snapshot",
+        ha::StateSource::DeviceEvent => "device_event",
+    }
+}
+
+/// Current observations of every capability in the inventory.
+///
+/// * `fresh`: the provider reports the device online with a value,
+/// * `stale`: a value is known but the device is not online,
+/// * `unknown`: no value; `value` is then `null`, never a guessed `false`.
+///
+/// `correlation_id` is derived from device, time and value, so the same
+/// observation always carries the same ID and a consumer can deduplicate it.
+async fn contract_observations(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<ContractObservation>>, StatusCode> {
+    principal(&headers, &state).await?;
+    let mut devices = state.inventory.devices().await;
+    devices.sort_by(|left, right| left.device_id.cmp(&right.device_id));
+    let messages = devices
+        .into_iter()
+        .map(|device| {
+            let received_at = contract_v1_time(&device.received_at)?;
+            let observed_at = match device.observed_at.as_deref() {
+                Some(raw) => contract_v1_time(raw)?,
+                None => received_at.clone(),
+            };
+            let source = format!(
+                "{}:{}",
+                device.provider,
+                state_source_name(&device.state_source)
+            );
+            if !contract_v1_id(&state.household_id)
+                || !contract_v1_id(&device.device_id)
+                || !contract_v1_id(device.capability_id)
+                || !contract_v1_text(&source, 80)
+            {
+                return None;
+            }
+            let quality = match (device.power, &device.availability) {
+                (Some(_), ha::Availability::Online) => "fresh",
+                (Some(_), _) => "stale",
+                (None, _) => "unknown",
+            };
+            let digest = <sha2::Sha256 as sha2::Digest>::digest(
+                format!(
+                    "{}\n{}\n{}\n{:?}",
+                    device.device_id, device.capability_id, observed_at, device.power
+                )
+                .as_bytes(),
+            );
+            let correlation_id = format!(
+                "observation:{}",
+                digest
+                    .iter()
+                    .take(16)
+                    .map(|byte| format!("{byte:02x}"))
+                    .collect::<String>()
+            );
+            Some(ContractObservation {
+                schema_version: "1.0",
+                kind: "observation",
+                household_id: state.household_id.clone(),
+                device_id: device.device_id,
+                capability_id: device.capability_id,
+                value: device.power,
+                observed_at,
+                received_at,
+                quality,
+                source,
+                correlation_id,
+            })
+        })
+        .collect::<Option<Vec<_>>>()
+        .ok_or(StatusCode::BAD_GATEWAY)?;
+    Ok(Json(messages))
+}
+
+/// A v1 wire `command` message: the ledger snapshot plus the time the intent
+/// was accepted. The append-only event history stays in `/v1/commands/{id}`.
+#[derive(Serialize)]
+struct ContractCommand {
+    schema_version: &'static str,
+    kind: &'static str,
+    household_id: String,
+    command_id: String,
+    device_id: String,
+    capability_id: String,
+    operation: &'static str,
+    value: Value,
+    actor: Actor,
+    idempotency_key: String,
+    correlation_id: String,
+    requested_at: String,
+    status: Status,
+    status_changed_at: String,
+    confirmation_level: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    evidence: Option<genesis_core::ledger::Evidence>,
+}
+
+/// The household's latest commands as v1 messages, newest first.
+async fn contract_commands(
+    State(state): State<AppState>,
+    Query(page): Query<CommandPage>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<ContractCommand>>, StatusCode> {
+    principal(&headers, &state).await?;
+    let limit = page
+        .limit
+        .unwrap_or(COMMAND_PAGE_DEFAULT)
+        .clamp(1, COMMAND_PAGE_LIMIT);
+    let ledger = state.ledger.lock().await;
+    let snapshots = ledger
+        .recent(&state.household_id, limit)
+        .map_err(map_ledger_error)?;
+    let mut messages = Vec::with_capacity(snapshots.len());
+    for snapshot in snapshots {
+        let request = snapshot.request;
+        // The intent was requested when the ledger accepted it: the first
+        // event of the command.
+        let requested_at = ledger
+            .events(&request.command_id)
+            .map_err(map_ledger_error)?
+            .first()
+            .and_then(|event| contract_v1_time(&event.at));
+        let (Some(requested_at), Some(status_changed_at)) =
+            (requested_at, contract_v1_time(&snapshot.status_changed_at))
+        else {
+            return Err(StatusCode::BAD_GATEWAY);
+        };
+        let ids_ok = [
+            &request.household_id,
+            &request.command_id,
+            &request.device_id,
+            &request.capability_id,
+            &request.actor.actor_id,
+            &request.idempotency_key,
+            &request.correlation_id,
+        ]
+        .iter()
+        .all(|id| contract_v1_id(id));
+        let value_ok = matches!(
+            request.value,
+            Value::Bool(_) | Value::Number(_) | Value::String(_)
+        );
+        let evidence_ok = snapshot.evidence.as_ref().map_or(true, |evidence| {
+            contract_v1_id(&evidence.reference) && contract_v1_time(&evidence.at).is_some()
+        });
+        if !ids_ok || !value_ok || !evidence_ok {
+            return Err(StatusCode::BAD_GATEWAY);
+        }
+        let evidence = snapshot.evidence.map(|mut evidence| {
+            evidence.at = contract_v1_time(&evidence.at).unwrap_or(evidence.at);
+            evidence
+        });
+        messages.push(ContractCommand {
+            schema_version: "1.0",
+            kind: "command",
+            household_id: request.household_id,
+            command_id: request.command_id,
+            device_id: request.device_id,
+            capability_id: request.capability_id,
+            operation: "set",
+            value: request.value,
+            actor: request.actor,
+            idempotency_key: request.idempotency_key,
+            correlation_id: request.correlation_id,
+            requested_at,
+            status: snapshot.status,
+            status_changed_at,
+            confirmation_level: snapshot.confirmation_level,
+            reason: snapshot.reason,
+            evidence,
+        });
+    }
+    Ok(Json(messages))
+}
+
 /// Posledné povely domácnosti, najnovší prvý.
 ///
 /// Bez tohto sa dá zistiť len stav povelu, ktorého identifikátor už niekto má.
@@ -4731,6 +4983,213 @@ mod tests {
         let (status, panel_devices) = call(state, "GET", "/v1/devices", Some(&token), None).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(panel_devices[0]["power"], true);
+    }
+
+    /// ELYSIUM-326: domácnosť ako správa v1 vznikne až z konfigurácie HA;
+    /// Genesis meno ani časové pásmo nevymýšľa.
+    #[tokio::test]
+    async fn v1_household_message_comes_from_the_home_assistant_configuration() {
+        let token = "o".repeat(32);
+        let mut state = test_state(None);
+        state.write_token = Some(token.clone());
+        let path = "/v1/contracts/1.0/household";
+        assert_eq!(
+            call(state.clone(), "GET", path, None, None).await.0,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            call(state.clone(), "GET", path, Some(&token), None).await.0,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        state.ha_registry = Registry::with(RegistrySnapshot {
+            location_name: Some("Doma".to_owned()),
+            time_zone: Some("Europe/Bratislava".to_owned()),
+            ..Default::default()
+        });
+        let (status, message) = call(state, "GET", path, Some(&token), None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            message,
+            serde_json::json!({
+                "schema_version": "1.0",
+                "kind": "household",
+                "household_id": "pilot-home",
+                "name": "Doma",
+                "time_zone": "Europe/Bratislava"
+            })
+        );
+    }
+
+    /// ELYSIUM-326: pozorovanie povie hodnotu iba vtedy, keď ju poskytovateľ
+    /// pozná; inak `unknown` s `null`, nikdy domyslené `false`.
+    #[tokio::test]
+    async fn v1_observations_carry_quality_and_never_guess_a_value() {
+        let token = "o".repeat(32);
+        let mut state = test_state(None);
+        state.write_token = Some(token.clone());
+        let mut living = pilot_light("ha:light.living", "Light");
+        living.observed_at = Some("2026-09-30T11:05:00+02:00".to_owned());
+        let mut lost = pilot_light("ha:light.hall", "Hall");
+        lost.power = None;
+        lost.availability = ha::Availability::Unknown;
+        let mut unplugged = pilot_light("shelly:plus-1:switch:0", "Bojler");
+        unplugged.provider = "shelly";
+        unplugged.provider_device_ref = "plus-1:switch:0".to_owned();
+        unplugged.availability = ha::Availability::Offline;
+        unplugged.state_source = ha::StateSource::DeviceEvent;
+        state.inventory = Inventory::with(vec![living, lost, unplugged]);
+
+        let path = "/v1/contracts/1.0/observations";
+        assert_eq!(
+            call(state.clone(), "GET", path, None, None).await.0,
+            StatusCode::UNAUTHORIZED
+        );
+        let (status, messages) = call(state.clone(), "GET", path, Some(&token), None).await;
+        assert_eq!(status, StatusCode::OK);
+        let summary: Vec<_> = messages
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|message| {
+                (
+                    message["device_id"].as_str().unwrap().to_owned(),
+                    message["value"].clone(),
+                    message["quality"].as_str().unwrap().to_owned(),
+                    message["source"].as_str().unwrap().to_owned(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            summary,
+            [
+                (
+                    "ha:light.hall".to_owned(),
+                    Value::Null,
+                    "unknown".to_owned(),
+                    "home_assistant:ha_snapshot".to_owned()
+                ),
+                (
+                    "ha:light.living".to_owned(),
+                    Value::Bool(true),
+                    "fresh".to_owned(),
+                    "home_assistant:ha_snapshot".to_owned()
+                ),
+                (
+                    "shelly:plus-1:switch:0".to_owned(),
+                    Value::Bool(true),
+                    "stale".to_owned(),
+                    "shelly:device_event".to_owned()
+                ),
+            ]
+        );
+        let living = &messages[1];
+        assert_eq!(living["schema_version"], "1.0");
+        assert_eq!(living["kind"], "observation");
+        assert_eq!(living["household_id"], "pilot-home");
+        assert_eq!(living["capability_id"], "power");
+        // Posun +02:00 sa prepočíta na UTC so `Z`, okamih ostane rovnaký.
+        assert_eq!(living["observed_at"], "2026-09-30T09:05:00.000Z");
+        assert_eq!(living["received_at"], "2026-09-30T09:05:00.000Z");
+        let correlation = living["correlation_id"].as_str().unwrap();
+        assert!(correlation.starts_with("observation:") && correlation.len() == 44);
+        assert_eq!(living.as_object().unwrap().len(), 11);
+        // To isté pozorovanie má pri ďalšom čítaní to isté ID.
+        let (_, again) = call(state, "GET", path, Some(&token), None).await;
+        assert_eq!(again[1]["correlation_id"], living["correlation_id"]);
+    }
+
+    /// ELYSIUM-326: povel ako správa v1 nesie stav z ledgeru, čas prijatia
+    /// zámeru a dôkaz iba vtedy, keď ho ledger má.
+    #[tokio::test]
+    async fn v1_command_messages_mirror_the_ledger_snapshot() {
+        let token = "o".repeat(32);
+        let mut state = test_state(None);
+        state.write_token = Some(token.clone());
+        {
+            let mut ledger = state.ledger.lock().await;
+            let actor = Actor {
+                actor_type: ActorType::User,
+                actor_id: "pilot-owner".to_owned(),
+            };
+            for (id, value) in [("cmd:on", true), ("cmd:off", false)] {
+                ledger
+                    .accept(CommandRequest {
+                        household_id: "pilot-home".to_owned(),
+                        command_id: id.to_owned(),
+                        device_id: "ha:light.living".to_owned(),
+                        capability_id: "power".to_owned(),
+                        value: Value::Bool(value),
+                        actor: actor.clone(),
+                        idempotency_key: format!("key-{id}"),
+                        correlation_id: format!("corr-{id}"),
+                    })
+                    .unwrap();
+                ledger
+                    .transition(id, Status::Sent, actor.clone(), None, None)
+                    .unwrap();
+            }
+            ledger
+                .transition(
+                    "cmd:on",
+                    Status::ProviderConfirmed,
+                    actor.clone(),
+                    Some(genesis_core::ledger::Evidence {
+                        kind: genesis_core::ledger::EvidenceKind::ProviderAck,
+                        reference: "ctx-1".to_owned(),
+                        at: "2026-12-07T18:00:00.000Z".to_owned(),
+                    }),
+                    None,
+                )
+                .unwrap();
+            ledger
+                .transition(
+                    "cmd:off",
+                    Status::Unknown,
+                    actor,
+                    None,
+                    Some("result_unverified".to_owned()),
+                )
+                .unwrap();
+        }
+        let path = "/v1/contracts/1.0/commands";
+        assert_eq!(
+            call(state.clone(), "GET", path, None, None).await.0,
+            StatusCode::UNAUTHORIZED
+        );
+        let (status, messages) = call(state, "GET", path, Some(&token), None).await;
+        assert_eq!(status, StatusCode::OK);
+        let messages = messages.as_array().unwrap();
+        assert_eq!(messages.len(), 2);
+        let by_id = |id: &str| {
+            messages
+                .iter()
+                .find(|message| message["command_id"] == id)
+                .unwrap()
+                .clone()
+        };
+        let on = by_id("cmd:on");
+        assert_eq!(on["schema_version"], "1.0");
+        assert_eq!(on["kind"], "command");
+        assert_eq!(on["operation"], "set");
+        assert_eq!(on["value"], true);
+        assert_eq!(on["status"], "provider_confirmed");
+        assert_eq!(on["confirmation_level"], "provider");
+        assert_eq!(
+            on["actor"],
+            serde_json::json!({"actor_type": "user", "actor_id": "pilot-owner"})
+        );
+        assert_eq!(
+            on["evidence"],
+            serde_json::json!({"kind": "provider_ack", "reference": "ctx-1", "at": "2026-12-07T18:00:00.000Z"})
+        );
+        assert!(on.get("reason").is_none());
+        assert!(on["requested_at"].as_str().unwrap().ends_with('Z'));
+        assert!(on["requested_at"].as_str().unwrap() <= on["status_changed_at"].as_str().unwrap());
+        let off = by_id("cmd:off");
+        assert_eq!(off["status"], "unknown");
+        assert_eq!(off["reason"], "result_unverified");
+        assert_eq!(off["confirmation_level"], "none");
+        assert!(off.get("evidence").is_none());
     }
 
     #[tokio::test]
