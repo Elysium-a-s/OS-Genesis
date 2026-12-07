@@ -62,8 +62,31 @@ Verziu app dáva obraz cez `GENESIS_APP_VERSION` (z `BUILD_VERSION`, teda z `con
 
 App má `backup: cold`. Záloha Home Assistanta ju zastaví, skopíruje `/data` a spustí znova. Za behu by mohla zachytiť SQLite súbor v strede zápisu. Záloha HA nesie verziu app aj jej dáta, takže jej obnova vráti oboje naraz. Platí však to isté ako pri obnove vyššie, a Genesis to tu nevie zachytiť: obnovená záloha HA vráti aj kreditívy, ktoré sa po nej odobrali. Po obnove zálohy HA preto skontrolujte `GET /v1/credentials` a odoberte, čo už nemá platiť.
 
+## Overenie na HA Green (asi 15 minút)
+
+Postup potrebuje HA Green s Genesis `0.1.8`, notebook s `curl` a `jq` a premennú `g` z kroku 1 v [ELYSIUM-503](ELYSIUM-503-overenie.md) (prístup cez Ingress s `write_token`).
+
+1. **Záloha HA pred aktualizáciou.** *Nastavenia → Systém → Zálohy → Vytvoriť zálohu → Čiastočná → OS Genesis Pilot.* Na `0.1.8` ešte nie je `backup: cold`, takže túto zálohu berte ako poistku, nie ako test.
+2. **Aktualizácia na `0.1.9`.** *Nastavenia → Doplnky → OS Genesis Pilot → Aktualizovať.* Ak sa aktualizácia neponúka, v obchode doplnkov dajte *⋮ → Skontrolovať aktualizácie*. V logu app má byť `database start event` s `first_recorded`.
+3. **Audit a snímok:**
+
+   ```bash
+   g v1/system/releases | jq '{app_version, schema_version, downgrade_floor, events: [.events[] | {event, previous_app_version, schema_from, artifact}]}'
+   g v1/backup | jq '[.[] | {name, kind, schema_version}]'
+   g health | jq .version
+   ```
+
+   Očakávané: `app_version` a `health.version` sú `0.1.9`, `schema_version` je 13 a jedna udalosť `first_recorded` má `schema_from` 12 a `artifact` `genesis-ledger-pre-update-v12-…`. Ten istý súbor je v zálohách s `kind: pre_update` a `schema_version: 12`.
+4. **Reštart nepíše nič.** *Reštartovať* app a znova `g v1/system/releases`: udalostí je rovnako ako v kroku 3.
+5. **Studená záloha HA.** Vytvorte čiastočnú zálohu app ako v kroku 1. V logu app má byť zastavenie a nový štart. Ďalší `g v1/system/releases` nesmie mať novú udalosť, lebo verzia sa nezmenila.
+6. **Voľba obnovy pri zdravej databáze.** Do `restore_backup` zadajte meno snímky z kroku 3, uložte a reštartujte. Očakávané: app beží, povely ani prístupy sa nezmenili (`g v1/credentials`) a v audite pribudne jedna udalosť `restore_skipped`. Po ďalšom reštarte už nepribudne žiadna. Potom voľbu vymažte.
+
+Do Jiry patria výstupy krokov 3, 4 a 6, verzia HA a poznámka, či záloha HA v kroku 5 app naozaj zastavila. Tokeny ani cookie `ingress_session` do Jiry nedávajte.
+
+Obnovu poškodenej databázy a návrat na staršiu verziu na jednotke takto overiť nejde. Databáza app v `/data` nie je dostupná z doplnku Terminal & SSH a návrat potrebuje verziu, ktorá hranicu návratu už pozná. Obe cesty pokrývajú testy v `core/src/upgrade.rs`.
+
 ## Čo nie je hotové
 
 - **Podpis obrazu.** Supervisor sťahuje `<image>:<version>` z GHCR cez TLS a overuje digest manifestu, nie podpis vydavateľa. Podpis cez Sigstore (cosign keyless) by do verejného transparentného logu zapísal digest a identitu repozitára a workflow. To je rozhodnutie vlastníka a v tomto kroku nie je urobené. Kontrola „neplatný balík sa nespustí“ je dnes splnená na úrovni databázy (nečitateľná alebo nepovolená schéma sa nespustí), nie na úrovni obrazu.
 - **Samostatná jednotka bez HA** (ELYSIUM-478) bude potrebovať vlastný aktualizátor s overením podpisu balíka pred spustením. Tento modul je jeho databázová polovica.
-- **Fyzické overenie na HA Green.** Aktualizácia na verziu so schémou 13, snímok v `/data/backups`, obnova poškodenej databázy a záznamy v audite sú overené testami v `core/src/upgrade.rs` a smoke testom obrazu. Na jednotke ich nikto neprešiel.
+- **Fyzické overenie na HA Green.** Postup je vyššie a zatiaľ ho nikto neprešiel.

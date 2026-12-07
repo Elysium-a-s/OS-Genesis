@@ -2604,7 +2604,10 @@ struct Diagnostics {
 
 #[derive(Serialize)]
 struct UnitDiagnostics {
-    version: &'static str,
+    /// Verzia app z obrazu, nie verzia crate (ELYSIUM-483). Crate je stále
+    /// 0.1.0, takže podpora by inak nevedela, čo na jednotke beží.
+    version: String,
+    schema_version: i64,
     household_id: String,
     /// Či je prepojenie na Home Assistant vôbec nastavené. Jednotka bez neho
     /// nie je pokazená, len nespojená, a panel to má povedať inak.
@@ -2666,7 +2669,7 @@ async fn support_diagnostics(
     }
     let link = state.ha_link.status().await;
     Ok(Json(serde_json::json!({
-        "unit_version": env!("CARGO_PKG_VERSION"),
+        "unit_version": &*state.app_version,
         "home_assistant_state": link.state,
         "home_assistant_last_error_category": link.last_error,
         "last_inventory_at": link.last_inventory_at,
@@ -2683,7 +2686,8 @@ async fn diagnostics(
     let devices = state.inventory.devices().await;
     Ok(Json(Diagnostics {
         unit: UnitDiagnostics {
-            version: env!("CARGO_PKG_VERSION"),
+            version: state.app_version.to_string(),
+            schema_version: genesis_core::ledger::SCHEMA_VERSION,
             household_id: state.household_id.clone(),
             home_assistant_configured: state.ha_config.is_some(),
         },
@@ -3014,11 +3018,11 @@ fn map_ledger_error(error: LedgerError) -> StatusCode {
     }
 }
 
-async fn health() -> Json<serde_json::Value> {
+async fn health(State(state): State<AppState>) -> Json<serde_json::Value> {
     Json(serde_json::json!({
         "status": "ok",
         "service": "genesis-core",
-        "version": env!("CARGO_PKG_VERSION")
+        "version": &*state.app_version
     }))
 }
 
@@ -6811,6 +6815,7 @@ mod tests {
         let bytes = to_bytes(health.into_body(), 1024).await.unwrap();
         let health: Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(health["status"], "ok");
+        assert_eq!(health["version"], "0.0.0-test");
         assert!(health.get("home_assistant").is_none());
 
         let (unauthorized, _) = call(state.clone(), "GET", "/v1/diagnostics", None, None).await;
@@ -6825,6 +6830,12 @@ mod tests {
         assert_eq!(body["home_assistant"]["last_error"], Value::Null);
         assert_eq!(body["home_assistant"]["last_inventory_at"], Value::Null);
         assert_eq!(body["unit"]["household_id"], "pilot-home");
+        // ELYSIUM-483: verzia app, nie verzia crate, a schéma databázy.
+        assert_eq!(body["unit"]["version"], "0.0.0-test");
+        assert_eq!(
+            body["unit"]["schema_version"],
+            genesis_core::ledger::SCHEMA_VERSION
+        );
         assert_eq!(
             body["health"]["adapter"]["reason_code"],
             "ha_not_configured"
