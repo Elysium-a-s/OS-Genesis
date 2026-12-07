@@ -49,7 +49,7 @@ Verzia `0.1.7` prináša tri zmeny, ktoré sú v `main` po `0.1.6`:
 - ELYSIUM-458: náhľad scény pred spustením a jednorazové potvrdenie citlivých krokov.
 - ELYSIUM-487: `revert` z Behavior hlási `withdrawn` iba po potvrdení zariadením, inak `withdrawn_unconfirmed` s incidentom.
 
-Backend už pred zmazaním cieľa alebo režimu posiela `revert` (FastAPI-module #435). Kým jednotka nemá `0.1.7`, nepotvrdené uzavretie ešte odpovedá `withdrawn`. Audit premenných prostredia je nezmenený: `run.sh` nastavuje všetko, čo core číta, okrem `GENESIS_LOG`. Ani táto verzia nie je po vydaní overená na skutočnom Green.
+Backend už pred zmazaním cieľa alebo režimu posiela `revert` (FastAPI-module #435). Kým jednotka nemá `0.1.7`, nepotvrdené uzavretie ešte odpovedá `withdrawn`. Audit premenných prostredia je nezmenený: `run.sh` nastavuje všetko, čo core číta, okrem `GENESIS_LOG`. `0.1.7` bola publikovaná (digest `sha256:d05503b3…`, rovnaký ako `sha-473ba43` v publikačnom behu 47696969123), ale nie overená na skutočnom Green.
 
 Verzia `0.1.8` pridáva vlastníkovi graf väzieb domácnosti (ELYSIUM-496):
 fyzické zariadenia, HA endpointy, aktívne schválené pravidlá a roly, so
