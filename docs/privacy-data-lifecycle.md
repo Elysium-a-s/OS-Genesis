@@ -9,6 +9,7 @@
 | Operational command and voice audit | Household | Not available through the personal privacy API | Preserved for command outcome and incident evidence | Until a separate audit retention policy is approved |
 | Behavior access and grants | Household | Not available through the personal privacy API | Active grants are preserved for authorization and relock | Grant lifecycle; deletion requires a separate safe revocation flow |
 | Energy samples (ELYSIUM-497) | Household | Owner: `GET /v1/energy` (consumption, not raw samples) | Not available separately | Deleted after 35 days; consumption reveals when someone is home |
+| Energy plan and its transitions (ELYSIUM-497) | Household | Owner: `GET /v1/energy/plan` | Not available separately | Transitions deleted after 35 days; approved plans kept as the approval record. The commands themselves stay in the command ledger |
 
 `GET /v1/privacy/categories` returns the available categories and the caller's permissions. Guests and service identities cannot use the personal privacy API. The owner cannot export another member's personal transcripts.
 

@@ -20,7 +20,7 @@ use genesis_core::{
     adapter_health, alerts, backup,
     behavior_channel::{self, BehaviorChannel, SignedRequest},
     behavior_decision::{BehaviorDecision, Operation},
-    dependency_graph, energy, energy_plan, explain,
+    dependency_graph, energy, energy_plan, energy_run, explain,
     grant::{self, AccessState},
     guest_grant,
     ha::{self, HaConfig, Inventory, Link, LinkState, LinkStatus, Registry, RegistrySnapshot},
@@ -381,6 +381,12 @@ fn app(state: AppState) -> Router {
         .route(
             "/v1/energy/tariff",
             get(energy_tariff).put(set_energy_tariff),
+        )
+        .route(
+            "/v1/energy/plan",
+            get(energy_plan_view)
+                .put(approve_energy_plan)
+                .delete(stop_energy_plan),
         )
         .route(
             "/v1/energy/plan/preview",
@@ -1000,9 +1006,13 @@ fn touches_sensitive(state: &AppState, plan: &Plan, devices: &[ha::Device]) -> b
 }
 
 fn step_sensitive(state: &AppState, step: &rule_plan::Step, devices: &[ha::Device]) -> bool {
-    state.sensitive_devices.contains(&step.device_id)
+    device_sensitive(state, &step.device_id, devices)
+}
+
+fn device_sensitive(state: &AppState, device_id: &str, devices: &[ha::Device]) -> bool {
+    state.sensitive_devices.iter().any(|id| id == device_id)
         || devices.iter().any(|device| {
-            device.device_id == step.device_id
+            device.device_id == device_id
                 && state
                     .sensitive_devices
                     .contains(&format!("ha:{}", device.provider_device_ref))
@@ -1914,6 +1924,8 @@ fn energy_plan_refusal(error: energy_plan::PlanError) -> EnergyPlanRefusal {
         PlanError::InvalidRequest(_) => (StatusCode::UNPROCESSABLE_ENTITY, "invalid_plan_request"),
         PlanError::NoTariff => (StatusCode::CONFLICT, "energy_tariff_missing"),
         PlanError::TimeZoneUnknown => (StatusCode::CONFLICT, "time_zone_unknown"),
+        PlanError::NotApprovable(_) => (StatusCode::CONFLICT, "energy_plan_not_approvable"),
+        PlanError::NoPlan => (StatusCode::NOT_FOUND, "energy_plan_missing"),
         PlanError::Ledger(_) => {
             tracing::error!(%error, "energy plan failed");
             (StatusCode::INTERNAL_SERVER_ERROR, "internal_error")
@@ -1992,6 +2004,111 @@ async fn energy_plan_preview(
     )
     .map(Json)
     .map_err(energy_plan_refusal)
+}
+
+/// ELYSIUM-497: platný plán, jeho rozvrh, prechody a vyhodnotenie.
+async fn energy_plan_view(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<energy_run::PlanView>, EnergyPlanRefusal> {
+    household_owner(&headers, &state)
+        .await
+        .map_err(|status| (status, Json(Value::Null)))?;
+    let devices = state.inventory.devices().await;
+    let readings = state.inventory.energy().await;
+    let rooms = state.ha_registry.snapshot().await;
+    let ledger = state.ledger.lock().await;
+    energy_plan_page(&state, &ledger, &devices, &readings, &rooms, Utc::now())
+        .map(Json)
+        .map_err(energy_plan_refusal)
+}
+
+/// Platný plán s rozvrhom, prechodmi a vyhodnotením.
+fn energy_plan_page(
+    state: &AppState,
+    ledger: &Ledger,
+    devices: &[ha::Device],
+    readings: &[ha::EnergyReading],
+    rooms: &RegistrySnapshot,
+    now: DateTime<Utc>,
+) -> Result<energy_run::PlanView, energy_plan::PlanError> {
+    let plan =
+        energy_run::active(ledger, &state.household_id)?.ok_or(energy_plan::PlanError::NoPlan)?;
+    let overview = energy::overview(
+        ledger,
+        devices,
+        readings,
+        rooms,
+        &state.sensitive_devices,
+        now,
+    )?;
+    let pricing = energy_run::pricing(ledger, &state.household_id, rooms.time_zone.as_deref())?;
+    energy_run::view(
+        ledger,
+        plan,
+        &overview,
+        pricing.as_ref(),
+        &state.sensitive_devices,
+        now,
+    )
+}
+
+/// ELYSIUM-497: schváli plán. Náhľad sa spraví znova z tej istej požiadavky,
+/// takže sa schváli to, čo platí teraz, nie to, čo platilo pri staršom náhľade.
+async fn approve_energy_plan(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<energy_plan::PreviewRequest>,
+) -> Result<Json<energy_run::PlanView>, EnergyPlanRefusal> {
+    let caller = household_owner(&headers, &state)
+        .await
+        .map_err(|status| (status, Json(Value::Null)))?;
+    let devices = state.inventory.devices().await;
+    let readings = state.inventory.energy().await;
+    let rooms = state.ha_registry.snapshot().await;
+    let ledger = state.ledger.lock().await;
+    let now = Utc::now();
+    let preview = energy_plan::preview(
+        &ledger,
+        &state.household_id,
+        &request,
+        &devices,
+        &readings,
+        &rooms,
+        &state.sensitive_devices,
+        now,
+    )
+    .map_err(energy_plan_refusal)?;
+    energy_run::approve(
+        &ledger,
+        &state.household_id,
+        &request.devices,
+        &preview,
+        &caller.actor_id,
+        now,
+    )
+    .map_err(energy_plan_refusal)?;
+    tracing::info!(actor_id = %caller.actor_id, "energy plan approved");
+    energy_plan_page(&state, &ledger, &devices, &readings, &rooms, now)
+        .map(Json)
+        .map_err(energy_plan_refusal)
+}
+
+/// ELYSIUM-497: zastaví plán. Zariadenia nechá v stave, v akom sú.
+async fn stop_energy_plan(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, EnergyPlanRefusal> {
+    let caller = household_owner(&headers, &state)
+        .await
+        .map_err(|status| (status, Json(Value::Null)))?;
+    let ledger = state.ledger.lock().await;
+    let plan_id = energy_run::stop(&ledger, &state.household_id, &caller.actor_id, Utc::now())
+        .map_err(energy_plan_refusal)?;
+    tracing::info!(%plan_id, actor_id = %caller.actor_id, "energy plan stopped");
+    Ok(Json(
+        serde_json::json!({ "plan_id": plan_id, "stopped": true }),
+    ))
 }
 
 /// Vlastník domácnosti. Párovanie ani odobranie prístupu nie je nič, čo by mal
@@ -3184,7 +3301,113 @@ async fn energy_sampler(ledger: Arc<Mutex<Ledger>>, inventory: Inventory) {
         if let Err(error) = energy::purge(&ledger, now) {
             tracing::warn!(%error, "energy retention cleanup failed");
         }
+        if let Err(error) = energy_run::purge(&ledger, now) {
+            tracing::warn!(%error, "energy plan action cleanup failed");
+        }
     }
+}
+
+/// Ako často sa runner pozrie, či je na rade prechod energetického plánu.
+const ENERGY_PLAN_TICK: Duration = Duration::from_secs(30);
+
+/// ELYSIUM-497: vykonáva prechody schváleného energetického plánu.
+async fn energy_plan_runner(state: AppState) {
+    let mut ticker = tokio::time::interval(ENERGY_PLAN_TICK);
+    loop {
+        ticker.tick().await;
+        if let Err(error) = run_energy_plan(&state, Utc::now()).await {
+            tracing::warn!(%error, "energy plan pass failed");
+        }
+    }
+}
+
+/// Rozhodne každý prechod plánu, ktorý je na rade: povel cez tú istú cestu ako
+/// panel, alebo zapísaný dôvod, prečo nie. Nikdy oboje, nikdy dvakrát.
+async fn run_energy_plan(
+    state: &AppState,
+    now: DateTime<Utc>,
+) -> Result<usize, energy_plan::PlanError> {
+    let registry = state.ha_registry.snapshot().await;
+    let due = {
+        let ledger = state.ledger.lock().await;
+        // Bez tarify alebo časového pásma sa rozvrh nedá spočítať. Prechody,
+        // ktoré medzitým uplynú, sa zapíšu ako `missed`, keď sa dá.
+        let Some(pricing) =
+            energy_run::pricing(&ledger, &state.household_id, registry.time_zone.as_deref())?
+        else {
+            return Ok(0);
+        };
+        energy_run::due(&ledger, &state.household_id, &pricing, now)?
+    };
+    for transition in &due {
+        let devices = state.inventory.devices().await;
+        let mut ledger = state.ledger.lock().await;
+        // Citlivé zariadenie sa overuje pri každom prechode: vlastník ho mohol
+        // označiť až po schválení plánu.
+        let refusal = if device_sensitive(state, &transition.device_id, &devices) {
+            Some("safety_critical")
+        } else if !plan_run::approver_active(&ledger, &state.household_id, &transition.approved_by)?
+        {
+            Some("approver_revoked")
+        } else {
+            None
+        };
+        let ha_config = match (refusal, state.ha_config.as_ref()) {
+            (None, Some(ha_config)) => ha_config,
+            (refusal, _) => {
+                let reason = refusal.unwrap_or("ha_not_configured");
+                tracing::info!(device_id = %transition.device_id, reason, "energy plan transition skipped");
+                energy_run::skip(&ledger, transition, reason, now)?;
+                continue;
+            }
+        };
+        let command_id = format!("cmd:{}", Uuid::new_v4());
+        if !energy_run::begin(&ledger, transition, &command_id, now)? {
+            continue;
+        }
+        let request = CommandRequest {
+            household_id: state.household_id.clone(),
+            command_id,
+            device_id: transition.device_id.clone(),
+            capability_id: "power".to_owned(),
+            value: Value::Bool(transition.power),
+            // Povel nesie automatizáciu, nie vlastníka. So schválením ho spája
+            // `plan_id` v aktérovi aj v korelácii.
+            actor: Actor {
+                actor_type: ActorType::Automation,
+                actor_id: transition.plan_id.clone(),
+            },
+            idempotency_key: transition.idempotency_key(),
+            correlation_id: transition.plan_id.clone(),
+        };
+        let (outcome, reason) = match ha_command::run_power_command(
+            ha_config,
+            &state.inventory,
+            &mut ledger,
+            request,
+        )
+        .await
+        {
+            Ok(snapshot) => {
+                tracing::info!(
+                    device_id = %transition.device_id,
+                    power = transition.power,
+                    status = ?snapshot.status,
+                    "energy plan transition sent"
+                );
+                ("sent", None)
+            }
+            // Odmietnuté skôr, než ledger povel prijal: nič sa neodoslalo.
+            Err(ExecutionError::UnknownDevice) => ("skipped", Some("not_controllable")),
+            Err(ExecutionError::NotExecutable) => ("skipped", Some("device_unavailable")),
+            Err(error) => {
+                tracing::warn!(%error, device_id = %transition.device_id, "energy plan command outcome cannot be proven");
+                ("unknown", None)
+            }
+        };
+        energy_run::finish(&ledger, transition, outcome, reason)?;
+    }
+    Ok(due.len())
 }
 
 async fn rule_trigger_sweeper(ledger: Arc<Mutex<Ledger>>, household_id: String) {
@@ -3694,6 +3917,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         central_unit_id: env::var("GENESIS_CENTRAL_UNIT_ID").ok(),
     };
     tokio::spawn(rule_run_executor(state.clone()));
+    tokio::spawn(energy_plan_runner(state.clone()));
     let router = with_ingress_guard(
         app(state),
         env::var("GENESIS_INGRESS_ONLY").ok().as_deref() == Some("true"),
@@ -6668,6 +6892,189 @@ mod tests {
         assert_eq!(body["time_zone"], "Europe/Bratislava");
         assert_eq!(body["devices"][0]["status"], "excluded");
         assert_eq!(body["devices"][0]["reason"], "safety_critical");
+    }
+
+    /// ELYSIUM-497: schválený plán prepne zariadenie raz pri každom prechode
+    /// cez auditovanú cestu povelov a citlivé zariadenie overí pri každom znova.
+    #[tokio::test]
+    async fn an_approved_energy_plan_switches_the_device_once_per_transition() {
+        let (mut state, fake) = plan_state(&[("light.living", false)]).await;
+        state.inventory = Inventory::with_energy(
+            vec![pilot_light("ha:light.living", "Bojler")],
+            vec![ha::EnergyReading {
+                sensor_id: "ha:sensor.living_power".to_owned(),
+                name: "Bojler výkon".to_owned(),
+                kind: ha::EnergyKind::Power,
+                value: Some(0.0),
+                cumulative: false,
+                observed_at: None,
+                availability: ha::Availability::Online,
+            }],
+        );
+        let mut rooms = RegistrySnapshot {
+            time_zone: Some("UTC".to_owned()),
+            ..Default::default()
+        };
+        rooms
+            .hardware_ref_of_device
+            .insert("ha:light.living".to_owned(), "ha:hw-boiler".to_owned());
+        rooms.hardware_ref_of_sensor.insert(
+            "ha:sensor.living_power".to_owned(),
+            "ha:hw-boiler".to_owned(),
+        );
+        state.ha_registry = Registry::with(rooms);
+        let owner = "o".repeat(32);
+        let member = "m".repeat(32);
+        let plan = serde_json::json!({
+            "devices": [{"device_id": "ha:light.living", "run_hours_per_day": 2}]
+        })
+        .to_string();
+
+        assert_eq!(
+            call(state.clone(), "GET", "/v1/energy/plan", Some(&member), None)
+                .await
+                .0,
+            StatusCode::FORBIDDEN
+        );
+        let (status, body) =
+            call(state.clone(), "GET", "/v1/energy/plan", Some(&owner), None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(body["error"], "energy_plan_missing");
+        let (status, body) = call(
+            state.clone(),
+            "PUT",
+            "/v1/energy/plan",
+            Some(&owner),
+            Some(plan.clone()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(body["error"], "energy_tariff_missing");
+
+        let now = Utc::now();
+        {
+            let ledger = state.ledger.lock().await;
+            let flat = energy_plan::Tariff {
+                currency: "EUR".to_owned(),
+                periods: vec![energy_plan::Period {
+                    name: "jednotná".to_owned(),
+                    price_per_kwh: 0.15,
+                    days: (1..=7).collect(),
+                    from: "00:00".to_owned(),
+                    to: "00:00".to_owned(),
+                }],
+            };
+            energy_plan::store(
+                &ledger,
+                "pilot-home",
+                flat,
+                "owner",
+                now - chrono::Duration::days(8),
+            )
+            .unwrap();
+            let mut t = now - chrono::Duration::days(2);
+            while t <= now {
+                energy::record(
+                    &ledger,
+                    &[ha::EnergyReading {
+                        sensor_id: "ha:sensor.living_power".to_owned(),
+                        name: "Bojler výkon".to_owned(),
+                        kind: ha::EnergyKind::Power,
+                        value: Some(100.0),
+                        cumulative: false,
+                        observed_at: None,
+                        availability: ha::Availability::Online,
+                    }],
+                    t,
+                )
+                .unwrap();
+                t += chrono::Duration::minutes(5);
+            }
+        }
+        let (status, view) = call(
+            state.clone(),
+            "PUT",
+            "/v1/energy/plan",
+            Some(&owner),
+            Some(plan),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{view}");
+        let plan_id = view["plan_id"].as_str().unwrap().to_owned();
+        assert_eq!(view["approved_preview"]["preview"], true);
+        assert_eq!(view["time_zone"], "UTC");
+        // Jednotná cena: zajtra beží prvé dve hodiny dňa.
+        let tomorrow = &view["schedule"][1];
+        assert_eq!(tomorrow["runs"].as_array().unwrap().len(), 1);
+        let on_at: DateTime<Utc> = tomorrow["runs"][0]["power_on_at"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        let off_at: DateTime<Utc> = tomorrow["runs"][0]["power_off_at"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert_eq!(off_at - on_at, chrono::Duration::hours(2));
+
+        let minute = chrono::Duration::minutes(1);
+        assert_eq!(run_energy_plan(&state, on_at + minute).await.unwrap(), 1);
+        assert_eq!(
+            run_energy_plan(&state, on_at + minute * 2).await.unwrap(),
+            0
+        );
+        assert_eq!(
+            *fake.calls.lock().unwrap(),
+            [("light.living".to_owned(), true)]
+        );
+        // Vlastník zariadenie medzitým označil za citlivé: vypnutie sa nevykoná.
+        let mut sensitive = state.clone();
+        sensitive.sensitive_devices = Arc::new(vec!["ha:light.living".to_owned()]);
+        assert_eq!(
+            run_energy_plan(&sensitive, off_at + minute).await.unwrap(),
+            1
+        );
+        assert_eq!(fake.calls.lock().unwrap().len(), 1);
+
+        let (_, view) = call(state.clone(), "GET", "/v1/energy/plan", Some(&owner), None).await;
+        let actions = view["actions"].as_array().unwrap();
+        assert_eq!(actions.len(), 2);
+        assert_eq!(actions[0]["power"], false);
+        assert_eq!(actions[0]["outcome"], "skipped");
+        assert_eq!(actions[0]["reason"], "safety_critical");
+        assert_eq!(actions[1]["power"], true);
+        assert_eq!(actions[1]["outcome"], "sent");
+        assert!(matches!(
+            actions[1]["command_status"].as_str(),
+            Some("provider_confirmed" | "device_confirmed")
+        ));
+        let commands = state.ledger.lock().await.recent("pilot-home", 10).unwrap();
+        assert_eq!(commands.len(), 1);
+        assert_eq!(commands[0].request.actor.actor_type, ActorType::Automation);
+        assert_eq!(commands[0].request.actor.actor_id, plan_id);
+        assert_eq!(view["evaluation"][0]["confidence"], "none");
+
+        let (status, body) = call(
+            state.clone(),
+            "DELETE",
+            "/v1/energy/plan",
+            Some(&owner),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["plan_id"], plan_id.as_str());
+        // Zastavený plán už nič neprepne.
+        assert_eq!(
+            run_energy_plan(&state, on_at + chrono::Duration::days(1) + minute)
+                .await
+                .unwrap(),
+            0
+        );
+        let (status, body) = call(state, "DELETE", "/v1/energy/plan", Some(&owner), None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(body["error"], "energy_plan_missing");
     }
 
     /// ELYSIUM-483: audit vydaní vidí iba vlastník a nesie verziu, schému a

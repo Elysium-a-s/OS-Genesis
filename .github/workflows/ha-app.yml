@@ -142,6 +142,12 @@ jobs:
           curl --silent --request POST --header 'Authorization: Bearer ABCDEFGHIJKLMNOPQRSTUVWXYZ012345' --header 'Content-Type: application/json' \
             --data '{"devices":[{"device_id":"ha:switch.ci","run_hours_per_day":2}]}' \
             http://127.0.0.1:18765/v1/energy/plan/preview | jq -e '.error == "time_zone_unknown"' >/dev/null
+          # Schválený plán zatiaľ nie je a bez časového pásma sa neschváli.
+          curl --silent --header 'Authorization: Bearer ABCDEFGHIJKLMNOPQRSTUVWXYZ012345' \
+            http://127.0.0.1:18765/v1/energy/plan | jq -e '.error == "energy_plan_missing"' >/dev/null
+          curl --silent --request PUT --header 'Authorization: Bearer ABCDEFGHIJKLMNOPQRSTUVWXYZ012345' --header 'Content-Type: application/json' \
+            --data '{"devices":[{"device_id":"ha:switch.ci","run_hours_per_day":2}]}' \
+            http://127.0.0.1:18765/v1/energy/plan | jq -e '.error == "time_zone_unknown"' >/dev/null
           # Reštart tej istej verzie do auditu nepíše nič.
           curl --fail --silent --header 'Authorization: Bearer ABCDEFGHIJKLMNOPQRSTUVWXYZ012345' http://127.0.0.1:18765/v1/system/releases \
             | jq -e '(.events | length) == 1' >/dev/null

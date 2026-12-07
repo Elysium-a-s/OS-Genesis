@@ -18,7 +18,9 @@
 //! ich nesťahuje z cudzej služby. Časové pásmo berie z konfigurácie HA, takže
 //! letný a zimný čas posúvajú hodiny správne.
 
-use chrono::{DateTime, Datelike, Duration, SecondsFormat, Timelike, Utc};
+use chrono::{
+    DateTime, Datelike, Duration, LocalResult, NaiveDate, SecondsFormat, TimeZone, Timelike, Utc,
+};
 use chrono_tz::Tz;
 use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -43,8 +45,12 @@ const MIN_RUNNING_SAMPLES: usize = 12;
 const MAX_DEVICES: usize = 20;
 const MAX_PERIODS: usize = 24;
 const MAX_PRICE: f64 = 10.0;
-/// Náhľad plánuje najbližších 24 hodín.
+/// Náhľad ukazuje najbližších 24 hodín.
 const HORIZON_HOURS: i64 = 24;
+/// Koľko plánovacích dní dopredu musí mať zariadenie dosť hodín s cenou.
+/// Tarifa sa môže líšiť podľa dňa a plán, ktorý by v niektorý deň nemal kedy
+/// bežať, by zariadenie v ten deň nezapol vôbec.
+const PLAN_DAYS_CHECKED: i64 = 7;
 
 #[derive(Debug, thiserror::Error, PartialEq)]
 pub enum PlanError {
@@ -58,6 +64,10 @@ pub enum PlanError {
     NoTariff,
     #[error("the household time zone is unknown")]
     TimeZoneUnknown,
+    #[error("the plan cannot be approved: {0}")]
+    NotApprovable(String),
+    #[error("no energy plan is approved")]
+    NoPlan,
 }
 
 impl From<LedgerError> for PlanError {
@@ -243,7 +253,7 @@ pub fn load(ledger: &Ledger, household_id: &str) -> Result<Option<TariffView>, P
 }
 
 /// Zariadenie, ktoré vlastník ponúka na posun do lacnejších hodín.
-#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct FlexibleDevice {
     pub device_id: String,
@@ -251,9 +261,9 @@ pub struct FlexibleDevice {
     pub run_hours_per_day: u8,
     /// Voliteľné okno v miestnom čase, v ktorom smie bežať (`HH:00`). Bez
     /// neho celý deň.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allowed_from: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allowed_to: Option<String>,
 }
 
@@ -319,12 +329,12 @@ pub struct Preview {
     pub devices: Vec<DevicePlan>,
 }
 
-fn round(value: f64, places: i32) -> f64 {
+pub(crate) fn round(value: f64, places: i32) -> f64 {
     let factor = 10f64.powi(places);
     (value * factor).round() / factor
 }
 
-fn window(device: &FlexibleDevice) -> Result<Option<(usize, usize)>, PlanError> {
+pub(crate) fn window(device: &FlexibleDevice) -> Result<Option<(usize, usize)>, PlanError> {
     match (&device.allowed_from, &device.allowed_to) {
         (None, None) => Ok(None),
         (Some(from), Some(to)) => match (hour(from), hour(to)) {
@@ -341,12 +351,76 @@ fn window(device: &FlexibleDevice) -> Result<Option<(usize, usize)>, PlanError> 
     }
 }
 
-fn in_window(window: Option<(usize, usize)>, hour: usize) -> bool {
+/// Hodiny plánovacieho dňa `date` ako začiatky v UTC: okno zariadenia, ktoré
+/// v ten deň začína, bez okna celý miestny deň.
+///
+/// Okno cez polnoc patrí dňu, v ktorom začína: `20:00`–`07:00` v pondelok
+/// pokrýva aj utorňajšie ráno. Hodina, ktorú prechod na letný čas preskočí,
+/// neexistuje; hodina, ktorú zimný čas zopakuje, je v dni dvakrát.
+fn day_hours(zone: Tz, date: NaiveDate, window: Option<(usize, usize)>) -> Vec<DateTime<Utc>> {
+    let mut local: Vec<(NaiveDate, usize)> = Vec::new();
     match window {
-        None => true,
-        Some((from, to)) if from < to => (from..to).contains(&hour),
-        Some((from, to)) => hour >= from || hour < to,
+        None => local.extend((0..24).map(|hour| (date, hour))),
+        Some((from, to)) if from < to => local.extend((from..to).map(|hour| (date, hour))),
+        Some((from, to)) => {
+            local.extend((from..24).map(|hour| (date, hour)));
+            if let Some(next) = date.succ_opt() {
+                local.extend((0..to).map(|hour| (next, hour)));
+            }
+        }
     }
+    local
+        .into_iter()
+        .filter_map(|(day, hour)| day.and_hms_opt(hour as u32, 0, 0))
+        .flat_map(|naive| match zone.from_local_datetime(&naive) {
+            LocalResult::Single(at) => vec![at],
+            LocalResult::Ambiguous(first, second) => vec![first, second],
+            LocalResult::None => Vec::new(),
+        })
+        .map(|at| at.with_timezone(&Utc))
+        .collect()
+}
+
+/// Najlacnejšie hodiny plánovacieho dňa `date`, zoradené podľa času, s cenou.
+/// Pri rovnakej cene skoršia. `None`, keď má deň menej hodín s cenou, než
+/// zariadenie potrebuje.
+///
+/// Náhľad aj vykonanie vyberajú hodiny touto funkciou, takže náhľad ukazuje
+/// presne to, čo by sa vykonalo.
+pub(crate) fn day_slots(
+    table: &PriceTable,
+    zone: Tz,
+    date: NaiveDate,
+    window: Option<(usize, usize)>,
+    hours: usize,
+) -> Option<Vec<(DateTime<Utc>, f64)>> {
+    let mut candidates: Vec<(DateTime<Utc>, f64)> = day_hours(zone, date, window)
+        .into_iter()
+        .filter_map(|at| table.price_at(zone, at).map(|price| (at, price)))
+        .collect();
+    if candidates.len() < hours {
+        return None;
+    }
+    candidates.sort_by(|left, right| left.1.total_cmp(&right.1).then(left.0.cmp(&right.0)));
+    candidates.truncate(hours);
+    candidates.sort_by_key(|(at, _)| *at);
+    Some(candidates)
+}
+
+/// Súvislé behy z hodín: `(zapnúť, vypnúť)`. Hodiny, ktoré na seba nadväzujú,
+/// aj cez hranicu plánovacích dní, sú jeden beh.
+pub(crate) fn runs(mut starts: Vec<DateTime<Utc>>) -> Vec<(DateTime<Utc>, DateTime<Utc>)> {
+    starts.sort();
+    starts.dedup();
+    let mut runs: Vec<(DateTime<Utc>, DateTime<Utc>)> = Vec::new();
+    for start in starts {
+        let end = start + Duration::hours(1);
+        match runs.last_mut() {
+            Some(last) if last.1 == start => last.1 = end,
+            _ => runs.push((start, end)),
+        }
+    }
+    runs
 }
 
 /// Náhľad plánu na najbližších 24 hodín. Nič nevykoná.
@@ -390,15 +464,8 @@ pub fn preview(
         .and_then(|name| name.parse().ok())
         .ok_or(PlanError::TimeZoneUnknown)?;
 
-    let first = now
-        .with_minute(0)
-        .and_then(|at| at.with_second(0))
-        .and_then(|at| at.with_nanosecond(0))
-        .unwrap_or(now)
-        + Duration::hours(1);
-    let horizon: Vec<DateTime<Utc>> = (0..HORIZON_HOURS)
-        .map(|offset| first + Duration::hours(offset))
-        .collect();
+    let horizon_end = now + Duration::hours(HORIZON_HOURS);
+    let today = now.with_timezone(&zone).date_naive();
     let overview = energy::overview(ledger, devices, readings, registry, sensitive, now)?;
 
     let mut plans = Vec::new();
@@ -477,35 +544,41 @@ pub fn preview(
         };
 
         let allowed = window(wanted)?;
-        let mut candidates: Vec<(f64, DateTime<Utc>)> = horizon
-            .iter()
-            .filter(|at| in_window(allowed, at.with_timezone(&zone).hour() as usize))
-            .filter_map(|at| table.price_at(zone, *at).map(|price| (price, *at)))
-            .collect();
-        if candidates.len() < hours {
+        // Každý z najbližších siedmich plánovacích dní musí mať kedy bežať.
+        let Some(week) = (0..PLAN_DAYS_CHECKED)
+            .map(|offset| day_slots(&table, zone, today + Duration::days(offset), allowed, hours))
+            .collect::<Option<Vec<_>>>()
+        else {
             plans.push(excluded("not_enough_priced_hours"));
             continue;
-        }
-        // Najlacnejšie hodiny; pri rovnakej cene skoršia.
-        candidates.sort_by(|left, right| left.0.total_cmp(&right.0).then(left.1.cmp(&right.1)));
-        candidates.truncate(hours);
-        candidates.sort_by_key(|(_, at)| *at);
-
-        let planned_kwh = running_w / 1000.0 * hours as f64;
-        let planned_cost: f64 = candidates
+        };
+        // Hodiny, ktoré by sa po schválení teraz vykonali v najbližších 24
+        // hodinách. Včerajší plánovací deň môže cez polnoc siahať do dneška.
+        let yesterday = day_slots(&table, zone, today - Duration::days(1), allowed, hours);
+        let slots: Vec<(DateTime<Utc>, f64)> = yesterday
             .iter()
-            .map(|(price, _)| price * running_w / 1000.0)
-            .sum();
-        let planned_price = planned_cost / planned_kwh;
+            .flatten()
+            .chain(week[0].iter())
+            .chain(week[1].iter())
+            .filter(|(at, _)| *at >= now && *at < horizon_end)
+            .copied()
+            .collect();
+
+        // Cena za deň je priemer týždňa: tarifa sa môže líšiť podľa dňa.
+        let week_prices: Vec<f64> = week.iter().flatten().map(|(_, price)| *price).collect();
+        let planned_price = week_prices.iter().sum::<f64>() / week_prices.len() as f64;
+        let planned_kwh = running_w / 1000.0 * hours as f64;
+        let planned_cost = planned_kwh * planned_price;
 
         let baseline_sensor = counter.or(power);
         let baseline = match baseline_sensor {
-            Some(sensor) => baseline(
+            Some(sensor) => measure(
                 ledger,
                 sensor.sensor.kind,
                 &sensor.sensor.sensor_id,
                 &table,
                 zone,
+                now - Duration::days(7),
                 now,
             )?,
             None => None,
@@ -527,9 +600,9 @@ pub fn preview(
             device_id: wanted.device_id.clone(),
             status: "planned",
             reason: None,
-            slots: candidates
+            slots: slots
                 .iter()
-                .map(|(price, at)| Slot {
+                .map(|(at, price)| Slot {
                     start: at
                         .with_timezone(&zone)
                         .to_rfc3339_opts(SecondsFormat::Secs, false),
@@ -550,28 +623,32 @@ pub fn preview(
         generated_at: now.to_rfc3339_opts(SecondsFormat::Secs, true),
         time_zone: zone.name().to_owned(),
         currency: tariff.tariff.currency,
-        horizon_from: first.to_rfc3339_opts(SecondsFormat::Secs, true),
-        horizon_to: (first + Duration::hours(HORIZON_HOURS))
-            .to_rfc3339_opts(SecondsFormat::Secs, true),
+        horizon_from: now.to_rfc3339_opts(SecondsFormat::Secs, true),
+        horizon_to: horizon_end.to_rfc3339_opts(SecondsFormat::Secs, true),
         devices: plans,
     })
 }
 
-/// Ako zariadenie bežalo za posledných 7 dní a za akú priemernú cenu.
+/// Ako zariadenie bežalo v období `[from, to]` a za akú priemernú cenu podľa
+/// tarify. `coverage` je podiel obdobia, ktorý meranie pokrýva.
 ///
 /// Cena úseku medzi dvomi vzorkami je cena hodiny jeho stredu. Úsek dlhší ako
 /// 15 minút sa neoceňuje, lebo nevieme, v ktorej hodine energia ubehla; jeho
 /// energia sa zaráta do spotreby, ale zníži `priced_share`.
-fn baseline(
+pub(crate) fn measure(
     ledger: &Ledger,
     kind: EnergyKind,
     sensor_id: &str,
     table: &PriceTable,
     zone: Tz,
-    now: DateTime<Utc>,
+    from: DateTime<Utc>,
+    to: DateTime<Utc>,
 ) -> Result<Option<Baseline>, PlanError> {
-    let window = Duration::days(7);
-    let samples = energy::samples(ledger, sensor_id, now - window, now)?;
+    let window = to - from;
+    if window <= Duration::zero() {
+        return Ok(None);
+    }
+    let samples = energy::samples(ledger, sensor_id, from, to)?;
     let mut covered = 0i64;
     let mut kwh_total = 0.0;
     let mut kwh_priced = 0.0;
@@ -852,7 +929,7 @@ mod tests {
         let home = home();
         let plan = run(&home, vec![flexible("ha:switch.boiler", 3)]).unwrap();
         assert!(plan.preview);
-        assert_eq!(plan.horizon_from, "2026-12-07T13:00:00Z");
+        assert_eq!(plan.horizon_from, "2026-12-07T12:30:00Z");
         let boiler = &plan.devices[0];
         assert_eq!(boiler.status, "planned");
         let starts: Vec<_> = boiler
@@ -860,12 +937,14 @@ mod tests {
             .iter()
             .map(|slot| slot.start.as_str())
             .collect();
+        // Bez okna je plánovací deň miestny deň. Dnešné najlacnejšie hodiny
+        // (00:00–03:00) už prešli, takže v najbližších 24 hodinách sú zajtrajšie.
         assert_eq!(
             starts,
             [
-                "2026-12-07T22:00:00+00:00",
-                "2026-12-07T23:00:00+00:00",
-                "2026-12-08T00:00:00+00:00"
+                "2026-12-08T00:00:00+00:00",
+                "2026-12-08T01:00:00+00:00",
+                "2026-12-08T02:00:00+00:00"
             ]
         );
         assert_eq!(boiler.running_power_w, Some(2000.0));
@@ -973,6 +1052,62 @@ mod tests {
             run(&empty, vec![flexible("ha:switch.boiler", 2)]),
             Err(PlanError::NoTariff)
         );
+    }
+
+    #[test]
+    fn a_plan_day_follows_its_window_across_midnight_and_clock_changes() {
+        let table = validate(&two_rate()).unwrap();
+        let bratislava: Tz = "Europe/Bratislava".parse().unwrap();
+        let night = Some((22, 6));
+        let date = |raw: &str| NaiveDate::parse_from_str(raw, "%Y-%m-%d").unwrap();
+
+        // Obyčajná noc: okno 22:00–06:00 má 8 hodín a patrí dňu začiatku.
+        let slots = day_slots(&table, bratislava, date("2026-12-07"), night, 8).unwrap();
+        assert_eq!(slots.first().unwrap().0, at("2026-12-07T21:00:00Z"));
+        assert_eq!(slots.last().unwrap().0, at("2026-12-08T04:00:00Z"));
+        assert!(day_slots(&table, bratislava, date("2026-12-07"), night, 9).is_none());
+
+        // Zimný čas zopakuje 02:00, noc má 9 hodín; letný ju preskočí, má 7.
+        assert_eq!(
+            day_slots(&table, bratislava, date("2026-10-24"), night, 9).map(|s| s.len()),
+            Some(9)
+        );
+        assert!(day_slots(&table, bratislava, date("2026-03-28"), night, 8).is_none());
+        assert_eq!(
+            day_slots(&table, bratislava, date("2026-03-28"), night, 7).map(|s| s.len()),
+            Some(7)
+        );
+
+        // Nadväzujúce hodiny sú jeden beh, aj cez hranicu plánovacích dní.
+        let hours = |raw: &[&str]| raw.iter().map(|raw| at(raw)).collect::<Vec<_>>();
+        assert_eq!(
+            runs(hours(&[
+                "2026-12-08T00:00:00Z",
+                "2026-12-07T23:00:00Z",
+                "2026-12-08T03:00:00Z",
+                "2026-12-08T00:00:00Z",
+            ])),
+            [
+                (at("2026-12-07T23:00:00Z"), at("2026-12-08T01:00:00Z")),
+                (at("2026-12-08T03:00:00Z"), at("2026-12-08T04:00:00Z")),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_device_without_prices_on_some_day_is_not_planned() {
+        let home = home();
+        // Tarifa iba na pracovné dni: v sobotu a nedeľu by bojler nemal kedy bežať.
+        let weekdays = Tariff {
+            periods: vec![Period {
+                days: (1..=5).collect(),
+                ..period("nízka", 0.10, "22:00", "06:00")
+            }],
+            ..two_rate()
+        };
+        store(&home.ledger, HOME, weekdays, "owner", at(NOW)).unwrap();
+        let plan = run(&home, vec![flexible("ha:switch.boiler", 2)]).unwrap();
+        assert_eq!(plan.devices[0].reason, Some("not_enough_priced_hours"));
     }
 
     #[test]
