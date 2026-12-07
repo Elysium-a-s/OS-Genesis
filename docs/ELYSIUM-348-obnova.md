@@ -60,6 +60,8 @@ Schéma v8 pridáva trvalé záznamy o vydaných proaktívnych návrhoch pre 24-
 
 Schéma v9 pridáva hosťovské oprávnenia na vybrané zariadenia a audit ich zmien a odmietnutí. Rollback na v8 vyžaduje zálohu pred aktualizáciou.
 
+Schéma v14 pridáva vzorky spotreby (ELYSIUM-497). Hranica návratu ostáva 13: binár so schémou 13 databázu prevezme a vzorky zahodí, nič iné nestratí.
+
 Schéma v13 pridáva audit vydaní a hranicu návratu (ELYSIUM-483). Od nej si core pred každou migráciou sám urobí snímok do priečinka záloh a bez neho migráciu nespustí. Podrobnosti sú v [ELYSIUM-483](ELYSIUM-483-aktualizacia.md).
 
 ## Rollback

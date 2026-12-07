@@ -99,8 +99,11 @@ Doteraz vydané:
 | `0.1.6` | `sha256:83fd3b0d…` | ELYSIUM-361, 465–468, 470, 471, 473–475, 477, 482, 484, 485 a 503 (bezpečné opakovanie, kompenzácia, schválené triggery) |
 | `0.1.7` | `sha256:d05503b3…` | ELYSIUM-458, 459 a 487 (náhľad scény, vysvetlenie stavu, potvrdený relock) |
 | `0.1.8` | `sha256:a19a835d…` | ELYSIUM-496 (graf väzieb a dopad výpadku HA) |
+| `0.1.9` | `sha256:31c404b4…` | ELYSIUM-483 (snímok pred migráciou, návrat cez hranicu, bezpečná obnova, audit vydaní), ELYSIUM-501 (párovanie iPhonu) |
 
 Digest sa dá doplniť až po publikovaní: obraz vzniká pri pushi do `main`, takže v čase, keď sa `version` zvyšuje, ešte neexistuje. Riadok je preto záznam o tom, čo bolo vydané, nie plán.
+
+Verzia `0.1.9` a nemenná značka `sha-15d047c` majú podľa publikačného behu 47853069755 rovnaký digest `sha256:31c404b4d72335728467eb2b0a59d54f45c0192e58c6cf69dcaa06e0443445b8` (commit `15d047cb30b8e077e174bce526cc4210f1f05eb3`). Smoke test vrátane verzie v `/health` a auditu vydaní pred reštartom aj po ňom prešiel. Inštalácia ani readback na HA Green nie sú potvrdené.
 
 Verzia `0.1.8` a nemenná značka `sha-563da3e` majú podľa publikačného behu 47804066813 rovnaký digest `sha256:a19a835d53a4a49dc94965f3a42a9da9535900fae1dd52a3337f431eab9f4826` (commit `563da3e344c54ec4ef5b20be7a9e93f4efd0cff4`). Smoke test vrátane owner-only grafu a publikovanie prešli. Inštalácia ani readback na HA Green nie sú potvrdené.
 
