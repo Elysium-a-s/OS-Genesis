@@ -1,6 +1,6 @@
 # Genesis contracts
 
-This directory defines the first versioned wire contract shared by Genesis core, the Home Assistant adapter, the Flutter panel, and later Elysium integration. It is a **contract**, not an API endpoint or a deployed service.
+This directory defines the first versioned wire contract shared by Genesis core, the Home Assistant adapter, the Flutter panel, and later Elysium integration. The schema defines individual messages. Genesis core now exposes the first live mapping at authenticated `GET /v1/contracts/1.0/devices`: each array item is a v1 `device` message. The other message kinds are not yet exposed through this transport.
 
 ## Version 1.0
 

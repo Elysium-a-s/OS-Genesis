@@ -1,5 +1,15 @@
 # Genesis core
 
+## Verziovaný výstup zariadení (ELYSIUM-326)
+
+`GET /v1/contracts/1.0/devices` vracia po autorizácii pole správ `device`
+podľa `contracts/v1/message.schema.json`. Každá správa nesie `schema_version`,
+`kind` a `household_id`; neposiela polia panelového inventára mimo schémy.
+Pôvodné `GET /v1/devices` a `GET /v1/inventory` zostávajú API pre panel.
+Ostatné typy správ v1 zatiaľ nemajú živý transport. Tento endpoint nepovažuje
+posledný pozorovaný stav za potvrdenie povelu; dostupnosť zariadenia ostáva
+samostatným poľom.
+
 ## Väzby domácnosti (ELYSIUM-496)
 
 `GET /v1/dependencies` vracia vlastníkovi graf fyzických zariadení, HA endpointov,

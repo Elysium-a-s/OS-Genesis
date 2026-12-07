@@ -279,6 +279,7 @@ fn app(state: AppState) -> Router {
         .route("/health", get(health))
         .route("/v1/me", get(me))
         .route("/v1/devices", get(devices))
+        .route("/v1/contracts/1.0/devices", get(contract_devices))
         .route("/v1/devices/{device_id}/explanation", get(explain_device))
         .route("/v1/timeline", get(timeline))
         .route("/v1/inventory", get(inventory))
@@ -537,6 +538,74 @@ async fn devices(
     Ok(Json(
         identified_device_views(&state, state.inventory.devices().await, &rooms).await?,
     ))
+}
+
+/// A v1 wire `device` message. The panel's richer DeviceView remains its
+/// existing API; this route deliberately emits only schema-defined fields.
+#[derive(Serialize)]
+struct ContractDevice {
+    schema_version: &'static str,
+    kind: &'static str,
+    household_id: String,
+    device_id: String,
+    name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    room_id: Option<String>,
+    provider: &'static str,
+    provider_device_ref: String,
+    availability: ha::Availability,
+}
+
+fn contract_v1_id(value: &str) -> bool {
+    value.len() <= 128
+        && value
+            .bytes()
+            .next()
+            .is_some_and(|byte| byte.is_ascii_alphanumeric())
+        && value.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b':' | b'-')
+        })
+}
+
+fn contract_v1_text(value: &str, max_chars: usize) -> bool {
+    !value.is_empty() && value.chars().count() <= max_chars
+}
+
+async fn contract_devices(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<ContractDevice>>, StatusCode> {
+    principal(&headers, &state).await?;
+    let rooms = state.ha_registry.snapshot().await;
+    let views = device_views(state.inventory.devices().await, &rooms);
+    let messages = views
+        .into_iter()
+        .map(|view| {
+            let device = &view.device;
+            if !contract_v1_id(&state.household_id)
+                || !contract_v1_id(&device.device_id)
+                || !view.area_id.as_deref().map_or(true, contract_v1_id)
+                || !contract_v1_text(&device.name, 160)
+                || !contract_v1_text(device.provider, 80)
+                || !contract_v1_text(&device.provider_device_ref, 256)
+            {
+                return None;
+            }
+            Some(ContractDevice {
+                schema_version: "1.0",
+                kind: "device",
+                household_id: state.household_id.clone(),
+                device_id: view.device.device_id,
+                name: view.device.name,
+                room_id: view.area_id,
+                provider: view.device.provider,
+                provider_device_ref: view.device.provider_device_ref,
+                availability: view.device.availability,
+            })
+        })
+        .collect::<Option<Vec<_>>>()
+        .ok_or(StatusCode::BAD_GATEWAY)?;
+    Ok(Json(messages))
 }
 
 #[derive(Serialize)]
@@ -4570,6 +4639,61 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn v1_device_messages_are_authenticated_and_schema_shaped() {
+        let token = "o".repeat(32);
+        let mut state = test_state(None);
+        state.write_token = Some(token.clone());
+        state.inventory = Inventory::with(vec![pilot_light("ha:light.living", "Light")]);
+
+        let (status, _) = call(
+            state.clone(),
+            "GET",
+            "/v1/contracts/1.0/devices",
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let (status, messages) = call(
+            state.clone(),
+            "GET",
+            "/v1/contracts/1.0/devices",
+            Some(&token),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            messages,
+            serde_json::json!([{
+                "schema_version": "1.0",
+                "kind": "device",
+                "household_id": "pilot-home",
+                "device_id": "ha:light.living",
+                "name": "Light",
+                "provider": "home_assistant",
+                "provider_device_ref": "light.living",
+                "availability": "online"
+            }])
+        );
+        let (status, panel_devices) =
+            call(state, "GET", "/v1/devices", Some(&token), None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(panel_devices[0]["power"], true);
+    }
+
+    #[tokio::test]
+    async fn v1_device_messages_reject_values_outside_the_contract() {
+        let token = "o".repeat(32);
+        let mut state = test_state(None);
+        state.write_token = Some(token.clone());
+        state.inventory = Inventory::with(vec![pilot_light("ha:light.living", &"x".repeat(161))]);
+
+        let (status, _) = call(state, "GET", "/v1/contracts/1.0/devices", Some(&token), None).await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
     }
 
     #[tokio::test]
