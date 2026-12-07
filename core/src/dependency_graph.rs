@@ -6,11 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::Serialize;
 
-use crate::{
-    identity::{CredentialView, Role},
-    physical_identity::EndpointIdentity,
-    rule_plan::Plan,
-};
+use crate::{identity::CredentialView, physical_identity::EndpointIdentity, rule_plan::Plan};
 
 #[derive(Clone, Debug, Serialize)]
 pub struct Node {
@@ -77,7 +73,7 @@ pub fn build(
             id: physical_node.clone(),
             kind: "physical_device",
             label: endpoint.name.clone(),
-            state: Some(endpoint.availability.clone()),
+            state: None,
         });
         nodes.insert(
             endpoint_node.clone(),
@@ -156,14 +152,14 @@ pub fn build(
         }
     }
 
-    let mut actors = BTreeMap::new();
-    actors.insert(owner_actor_id.to_owned(), Role::Owner);
+    let mut actors = BTreeSet::new();
+    actors.insert((owner_actor_id.to_owned(), "owner"));
     for credential in credentials.iter().filter(|item| item.revoked_at.is_none()) {
-        actors.insert(credential.actor_id.clone(), credential.role);
+        actors.insert((credential.actor_id.clone(), credential.role.as_str()));
     }
     for (actor, role) in actors {
         let actor_node = format!("actor:{actor}");
-        let role_node = format!("role:{}", role.as_str());
+        let role_node = format!("role:{role}");
         nodes.entry(actor_node.clone()).or_insert_with(|| Node {
             id: actor_node.clone(),
             kind: "person",
@@ -173,7 +169,7 @@ pub fn build(
         nodes.entry(role_node.clone()).or_insert_with(|| Node {
             id: role_node.clone(),
             kind: "role",
-            label: role.as_str().into(),
+            label: role.into(),
             state: None,
         });
         edges.push(Edge {
