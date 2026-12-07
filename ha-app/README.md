@@ -59,6 +59,9 @@ je v repozitári, ale presné modely dvoch zariadení a fyzické merania ešte
 chýbajú. Publikovanie obrazu ani inštalácia na HA Green nie sú dôkazom
 fyzického PASS.
 
+`0.1.8` je publikovaná: `0.1.8` aj `sha-563da3e` majú v behu 47804066813
+rovnaký digest `sha256:a19a835d…`. Na HA Green zostáva neoverená.
+
 Pri `0.1.5` som znova prešiel, čo core číta z prostredia a čo mu app nastavuje. Tentoraz nič tmavé nepribudlo: jediná premenná, ktorú `run.sh` nenastavuje, je `GENESIS_LOG` — úroveň logovania s funkčným predvolením, teda ladenie, nie funkcia. Vystavená ako možnosť app nie je a tento release ju nepridáva.
 
 ### Čo bolo v obraze a nedalo sa zapnúť
