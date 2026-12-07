@@ -20,7 +20,7 @@ use genesis_core::{
     adapter_health, alerts, backup,
     behavior_channel::{self, BehaviorChannel, SignedRequest},
     behavior_decision::{BehaviorDecision, Operation},
-    explain,
+    dependency_graph, explain,
     grant::{self, AccessState},
     guest_grant,
     ha::{self, HaConfig, Inventory, Link, LinkState, LinkStatus, Registry, RegistrySnapshot},
@@ -263,6 +263,7 @@ fn app(state: AppState) -> Router {
         .route("/v1/devices/{device_id}/explanation", get(explain_device))
         .route("/v1/timeline", get(timeline))
         .route("/v1/inventory", get(inventory))
+        .route("/v1/dependencies", get(dependencies))
         .route(
             "/v1/device-identity/proposals",
             get(device_identity_proposals),
@@ -563,6 +564,51 @@ async fn inventory(
             rooms_incomplete: rooms.partial,
         },
     }))
+}
+
+/// Only the owner may inspect people and the rules that connect them to
+/// devices. A missing HA connection makes this graph incomplete, never empty.
+async fn dependencies(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<dependency_graph::Graph>, StatusCode> {
+    let owner = household_owner(&headers, &state).await?;
+    let rooms = state.ha_registry.snapshot().await;
+    let devices = state.inventory.devices().await;
+    let link = state.ha_link.status().await;
+    let link_state = match link.state {
+        LinkState::NotConfigured => "not_configured",
+        LinkState::Connecting => "connecting",
+        LinkState::Connected => "connected",
+        LinkState::Disconnected => "disconnected",
+    };
+    let ledger = state.ledger.lock().await;
+    let endpoints = physical_identity::observe(&ledger, &state.household_id, &devices, &rooms)
+        .map_err(map_ledger_error)?;
+    let active =
+        rule_trigger::active_rules(&ledger, &state.household_id).map_err(map_ledger_error)?;
+    let mut plans = Vec::new();
+    let mut plans_complete = true;
+    for rule in active {
+        if let Some(plan) =
+            plan_run::approved(&ledger, &state.household_id, &rule.plan_id, rule.revision)
+                .map_err(map_ledger_error)?
+        {
+            plans.push(plan);
+        } else {
+            plans_complete = false;
+        }
+    }
+    let credentials =
+        identity::credentials(&ledger, &state.household_id).map_err(map_identity_error)?;
+    Ok(Json(dependency_graph::build(
+        &endpoints,
+        &plans,
+        &credentials,
+        &owner.actor_id,
+        link_state,
+        link.state == LinkState::Connected && !rooms.partial && plans_complete,
+    )))
 }
 
 /// A proposal is based on the current live inventory and HA device registry.
@@ -4329,6 +4375,39 @@ mod tests {
             status,
             serde_json::from_slice(&bytes).unwrap_or(Value::Null),
         )
+    }
+
+    #[tokio::test]
+    async fn dependency_graph_is_owner_only_and_marks_disconnected_ha_incomplete() {
+        let owner = "o".repeat(32);
+        let member = "m".repeat(32);
+        let guest = "g".repeat(32);
+        let mut state = test_state(None);
+        state.write_token = Some(owner.clone());
+        state.member_token = Some(member.clone());
+        state.guest_token = Some(guest.clone());
+        for token in [&member, &guest] {
+            assert_eq!(
+                call(state.clone(), "GET", "/v1/dependencies", Some(token), None)
+                    .await
+                    .0,
+                StatusCode::FORBIDDEN
+            );
+        }
+        let (status, graph) = call(state, "GET", "/v1/dependencies", Some(&owner), None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(graph["complete"], false);
+        let adapter = graph["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|node| node["id"] == "adapter:home_assistant")
+            .unwrap();
+        assert_eq!(adapter["state"], "not_configured");
+        assert_eq!(
+            graph["adapter_impacts"][0]["endpoint_ids"],
+            serde_json::json!([])
+        );
     }
 
     #[tokio::test]

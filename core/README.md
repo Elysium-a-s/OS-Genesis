@@ -1,5 +1,20 @@
 # Genesis core
 
+## Väzby domácnosti (ELYSIUM-496)
+
+`GET /v1/dependencies` vracia vlastníkovi graf fyzických zariadení, HA endpointov,
+aktívnych schválených pravidiel, aktérov a rolí. Každá hrana nesie zdroj
+(`physical_identity`, `ha_inventory`, `approved_plan` alebo `credential`).
+Ostatné roly dostanú 403, pretože graf obsahuje väzby ľudí a pravidiel.
+Panel zobrazuje uzly, hrany a odhad dopadu odpojenia Home Assistanta.
+
+`adapter_impacts` je **odhad závislostí**, nie predpoveď fyzického stavu:
+počíta živé endpointy a aktívne pravidlá, ktoré ich cielia. Ak HA nie je
+pripojený, register je neúplný, schválený plán chýba alebo cieľ pravidla
+nie je v inventári, `complete` je `false`; nulový počet potom neznamená
+nulový dopad. Zatiaľ existuje iba HA adaptér. Natívne protokoly a pravidlá,
+ktoré nemajú aktívny trigger, tento pilotný graf ešte nezahŕňa.
+
 ## Fyzická identita zariadení
 
 `GET /v1/inventory` a `GET /v1/devices` vracajú popri doterajšom `device_id` aj

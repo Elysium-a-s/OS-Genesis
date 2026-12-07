@@ -12,6 +12,31 @@ http.Response _ok(String body, [int status = 200]) =>
     http.Response.bytes(utf8.encode(body), status);
 
 void main() {
+  test('owner dependency graph keeps source and impact without token in URL', () async {
+    final calls = <http.Request>[];
+    final client = MockClient((request) async {
+      calls.add(request);
+      return _ok(jsonEncode({
+        'nodes': [{'id': 'adapter:home_assistant', 'kind': 'integration',
+          'label': 'Home Assistant', 'state': 'disconnected'}],
+        'edges': [{'from': 'endpoint:ha:light.a', 'to': 'adapter:home_assistant',
+          'relation': 'uses_integration', 'source': 'ha_inventory'}],
+        'adapter_impacts': [{'adapter_id': 'adapter:home_assistant',
+          'endpoint_ids': ['ha:light.a'], 'physical_device_ids': ['physical:one'],
+          'plan_ids': ['plan:night']}],
+        'complete': false,
+      }));
+    });
+    final api = GenesisApi(baseUrl: Uri.parse('https://green.local/'), client: client);
+    final graph = await api.dependencies('owner-secret');
+    expect(graph.complete, false);
+    expect(graph.edges.single['source'], 'ha_inventory');
+    expect(graph.impacts.single['plan_ids'], ['plan:night']);
+    expect(calls.single.url.path, '/v1/dependencies');
+    expect(calls.single.headers['authorization'], 'Bearer owner-secret');
+    expect(calls.single.url.toString(), isNot(contains('owner-secret')));
+  });
+
   test('support access is issued by owner and revoked by opaque ID', () async {
     final calls = <http.Request>[];
     final client = MockClient((request) async {

@@ -185,6 +185,24 @@ class GenesisInventory {
       devices.where((device) => device.areaId == null).toList();
 }
 
+class GenesisDependencyGraph {
+  const GenesisDependencyGraph({required this.nodes, required this.edges,
+    required this.impacts, required this.complete});
+
+  final List<Map<String, dynamic>> nodes;
+  final List<Map<String, dynamic>> edges;
+  final List<Map<String, dynamic>> impacts;
+  final bool complete;
+
+  factory GenesisDependencyGraph.fromJson(Map<String, dynamic> json) =>
+      GenesisDependencyGraph(
+        nodes: (json['nodes'] as List<dynamic>).cast<Map<String, dynamic>>(),
+        edges: (json['edges'] as List<dynamic>).cast<Map<String, dynamic>>(),
+        impacts: (json['adapter_impacts'] as List<dynamic>).cast<Map<String, dynamic>>(),
+        complete: json['complete'] as bool,
+      );
+}
+
 /// Dôkaz, na ktorý sa stav povelu odvoláva.
 ///
 /// `provider_ack` je potvrdenie od Home Assistanta, že povel prijal;
@@ -902,6 +920,11 @@ class GenesisApi {
   Future<GenesisInventory> inventory(String readToken) async =>
       GenesisInventory.fromJson(
         await _getJson('v1/inventory', readToken, 'inventory'),
+      );
+
+  Future<GenesisDependencyGraph> dependencies(String ownerToken) async =>
+      GenesisDependencyGraph.fromJson(
+        await _getJson('v1/dependencies', ownerToken, 'dependencies'),
       );
 
   Future<List<GenesisMergeProposal>> deviceIdentityProposals(String ownerToken) async {
