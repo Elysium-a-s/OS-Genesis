@@ -8176,8 +8176,8 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
         let now = Utc::now();
-        let at = (now - chrono::Duration::minutes(1))
-            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let at =
+            (now - chrono::Duration::minutes(1)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
         let plan = approved_plan(&at, 1, true).replace("ha:light.living", device_id);
         assert_eq!(
             call(
