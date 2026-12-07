@@ -151,6 +151,8 @@ jobs:
           # Náhľad migrácie pri nedostupnom HA povie prečo, nie chybu servera.
           curl --silent --header 'Authorization: Bearer ABCDEFGHIJKLMNOPQRSTUVWXYZ012345' \
             http://127.0.0.1:18765/v1/migration/ha/preview | jq -e '.error == "ha_unavailable"' >/dev/null
+          curl --fail --silent --header 'Authorization: Bearer ABCDEFGHIJKLMNOPQRSTUVWXYZ012345' \
+            http://127.0.0.1:18765/v1/migration/ha/moves | jq -e '. == []' >/dev/null
           # Reštart tej istej verzie do auditu nepíše nič.
           curl --fail --silent --header 'Authorization: Bearer ABCDEFGHIJKLMNOPQRSTUVWXYZ012345' http://127.0.0.1:18765/v1/system/releases \
             | jq -e '(.events | length) == 1' >/dev/null

@@ -384,6 +384,15 @@ fn app(state: AppState) -> Router {
             get(energy_tariff).put(set_energy_tariff),
         )
         .route("/v1/migration/ha/preview", get(ha_migration_preview))
+        .route("/v1/migration/ha/moves", get(ha_migration_moves))
+        .route(
+            "/v1/migration/ha/move",
+            axum::routing::post(ha_migration_move),
+        )
+        .route(
+            "/v1/migration/ha/return",
+            axum::routing::post(ha_migration_return),
+        )
         .route(
             "/v1/energy/plan",
             get(energy_plan_view)
@@ -1413,9 +1422,26 @@ async fn approve_plan(
     Json(plan): Json<Plan>,
 ) -> Result<StatusCode, StatusCode> {
     let caller = household_owner(&headers, &state).await?;
+    let devices = state.inventory.devices().await;
+    let rooms = state.ha_registry.snapshot().await;
+    let ledger = state.ledger.lock().await;
+    approve_triggered_plan(&state, &ledger, &plan, &caller.actor_id, &devices, &rooms)?;
+    Ok(StatusCode::CREATED)
+}
+
+/// Schváli plán so spúšťačom a zaregistruje spúšťač. Rovnaká cesta pre
+/// ručné schválenie (ELYSIUM-503) aj presun automatizácie z HA (ELYSIUM-481).
+fn approve_triggered_plan(
+    state: &AppState,
+    ledger: &Ledger,
+    plan: &Plan,
+    approved_by: &str,
+    devices: &[ha::Device],
+    rooms: &RegistrySnapshot,
+) -> Result<(), StatusCode> {
     let actor = Actor {
         actor_type: ActorType::User,
-        actor_id: caller.actor_id.clone(),
+        actor_id: approved_by.to_owned(),
     };
     let trigger = match &plan.trigger {
         rule_plan::Trigger::At { at } => Trigger::At { at: at.clone() },
@@ -1430,23 +1456,20 @@ async fn approve_plan(
         },
         rule_plan::Trigger::Manual => return Err(StatusCode::UNPROCESSABLE_ENTITY),
     };
-    let devices = state.inventory.devices().await;
-    let rooms = state.ha_registry.snapshot().await;
-    let ledger = state.ledger.lock().await;
-    physical_identity::observe(&ledger, &state.household_id, &devices, &rooms)
+    physical_identity::observe(ledger, &state.household_id, devices, rooms)
         .map_err(map_ledger_error)?;
     let validation_devices =
-        physical_identity::with_physical_aliases(&ledger, &state.household_id, &devices)
+        physical_identity::with_physical_aliases(ledger, &state.household_id, devices)
             .map_err(map_ledger_error)?;
     rule_plan::validate_for_approval(
-        &plan,
+        plan,
         &state.household_id,
         &actor,
         Role::Owner,
         &validation_devices,
     )
     .map_err(map_plan_rejection)?;
-    if touches_sensitive(&state, &plan, &validation_devices) {
+    if touches_sensitive(state, plan, &validation_devices) {
         return Err(StatusCode::UNPROCESSABLE_ENTITY);
     }
     if let Trigger::DeviceState {
@@ -1462,9 +1485,9 @@ async fn approve_plan(
             return Err(StatusCode::UNPROCESSABLE_ENTITY);
         }
     }
-    plan_run::approve(&ledger, &plan, &caller.actor_id).map_err(map_ledger_error)?;
+    plan_run::approve(ledger, plan, approved_by).map_err(map_ledger_error)?;
     rule_trigger::register(
-        &ledger,
+        ledger,
         &RuleTrigger {
             household_id: plan.household_id.clone(),
             plan_id: plan.plan_id.clone(),
@@ -1473,7 +1496,7 @@ async fn approve_plan(
         },
     )
     .map_err(map_ledger_error)?;
-    Ok(StatusCode::CREATED)
+    Ok(())
 }
 
 /// The owner checked the devices of an uncertain run. The run stays
@@ -2008,49 +2031,364 @@ async fn energy_plan_preview(
     .map_err(energy_plan_refusal)
 }
 
+type MigrationRefusal = (StatusCode, Json<Value>);
+
+fn migration_refusal(status: StatusCode, code: &str) -> MigrationRefusal {
+    (
+        status,
+        Json(serde_json::json!({ "error": code, "detail": null })),
+    )
+}
+
+fn migration_internal(error: LedgerError) -> MigrationRefusal {
+    tracing::error!(%error, "HA migration failed");
+    migration_refusal(StatusCode::INTERNAL_SERVER_ERROR, "internal_error")
+}
+
+fn migration_read_refusal(error: ha_migration::MigrationError) -> MigrationRefusal {
+    match error {
+        ha_migration::MigrationError::Unavailable => {
+            migration_refusal(StatusCode::SERVICE_UNAVAILABLE, "ha_unavailable")
+        }
+        ha_migration::MigrationError::Refused => {
+            migration_refusal(StatusCode::BAD_GATEWAY, "ha_refused")
+        }
+    }
+}
+
+/// Schválené plány pravidiel, ktoré práve majú aktívny spúšťač.
+fn active_rule_plans(ledger: &Ledger, household_id: &str) -> Result<Vec<Plan>, LedgerError> {
+    let mut plans = Vec::new();
+    for rule in rule_trigger::active_rules(ledger, household_id)? {
+        if let Some((plan, _)) =
+            plan_run::approved(ledger, household_id, &rule.plan_id, rule.revision)?
+        {
+            plans.push(plan);
+        }
+    }
+    Ok(plans)
+}
+
+/// Plán z preloženej automatizácie. Ten istý obsah dostane tú istú revíziu,
+/// iný obsah ďalšiu: schválená revízia sa nikdy neprepisuje.
+fn migrated_plan(
+    ledger: &Ledger,
+    household_id: &str,
+    rule: &PortableRule,
+    approved_by: &str,
+) -> Result<Plan, LedgerError> {
+    let mut plan = Plan {
+        schema_version: "1.0".to_owned(),
+        kind: rule.kind.clone(),
+        household_id: household_id.to_owned(),
+        plan_id: rule.plan_id.clone(),
+        revision: 1,
+        actor: rule_plan::PlanActor {
+            actor_type: ActorType::User,
+            actor_id: approved_by.to_owned(),
+        },
+        trigger: rule.trigger.clone(),
+        conditions: rule.conditions.clone(),
+        steps: rule.steps.clone(),
+    };
+    if let Some(previous) = plan_run::latest_approved(ledger, household_id, &plan.plan_id)? {
+        plan.revision = previous.revision;
+        if serde_json::to_string(&previous)? != serde_json::to_string(&plan)? {
+            plan.revision = previous.revision + 1;
+        }
+    }
+    Ok(plan)
+}
+
+/// Automatizácia, ktorú vlastník potvrdzuje, s odtlačkom z náhľadu.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MigrationItem {
+    entity_id: String,
+    fingerprint: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MigrationMoveRequest {
+    automations: Vec<MigrationItem>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MigrationReturnRequest {
+    entity_ids: Vec<String>,
+}
+
+/// Najviac toľko automatizácií v jednom presune alebo návrate.
+const MAX_MIGRATION_ITEMS: usize = 50;
+
+fn migration_refused(refused: Vec<Value>) -> MigrationRefusal {
+    (
+        StatusCode::CONFLICT,
+        Json(serde_json::json!({
+            "error": "migration_not_confirmable",
+            "detail": null,
+            "automations": refused,
+        })),
+    )
+}
+
+fn valid_migration_request<'a>(entity_ids: impl Iterator<Item = &'a str>) -> bool {
+    let entity_ids: Vec<&str> = entity_ids.collect();
+    let unique: std::collections::BTreeSet<&str> = entity_ids.iter().copied().collect();
+    !entity_ids.is_empty()
+        && entity_ids.len() <= MAX_MIGRATION_ITEMS
+        && unique.len() == entity_ids.len()
+}
+
+/// ELYSIUM-481: presunie potvrdené automatizácie z HA do Genesis.
+///
+/// Všetko sa najprv overí na čerstvom čítaní z HA. Ak čo len jedna
+/// automatizácia nesedí s náhľadom, nezmení sa nič. Potom pre každú: Genesis
+/// schváli pravidlo a až potom v HA vypne automatizáciu. Keď HA vypnutie
+/// odmietne, pravidlo sa hneď zruší, aby nebežali dve kópie.
+async fn ha_migration_move(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<MigrationMoveRequest>,
+) -> Result<Json<Value>, MigrationRefusal> {
+    let caller = household_owner(&headers, &state)
+        .await
+        .map_err(|status| (status, Json(Value::Null)))?;
+    if !valid_migration_request(
+        request
+            .automations
+            .iter()
+            .map(|item| item.entity_id.as_str()),
+    ) {
+        return Err(migration_refusal(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_migration_request",
+        ));
+    }
+    let Some(ha_config) = state.ha_config.as_ref() else {
+        return Err(migration_refusal(StatusCode::CONFLICT, "ha_not_configured"));
+    };
+    let snapshot = ha_migration::read(ha_config)
+        .await
+        .map_err(migration_read_refusal)?;
+    let devices = state.inventory.devices().await;
+    let rooms = state.ha_registry.snapshot().await;
+
+    let confirmed = {
+        let ledger = state.ledger.lock().await;
+        let rules = active_rule_plans(&ledger, &state.household_id).map_err(migration_internal)?;
+        let preview = ha_migration::preview(
+            &snapshot,
+            &devices,
+            &rooms,
+            &rules,
+            &state.sensitive_devices,
+            &state.household_id,
+            Utc::now(),
+        );
+        let mut refused = Vec::new();
+        let mut confirmed = Vec::new();
+        for item in &request.automations {
+            let moved = ha_migration::active_move(&ledger, &state.household_id, &item.entity_id)
+                .map_err(migration_internal)?;
+            let mapping = preview
+                .automations
+                .iter()
+                .find(|mapping| mapping.entity_id == item.entity_id);
+            let reason = match (mapping, moved) {
+                (None, _) => Some("not_found"),
+                (Some(_), Some(_)) => Some("already_moved"),
+                (Some(mapping), None)
+                    if mapping.fingerprint.as_deref() != Some(item.fingerprint.as_str()) =>
+                {
+                    Some("changed_since_preview")
+                }
+                (Some(mapping), None) if mapping.status != "importable" => Some(mapping.status),
+                // Vypnutá automatizácia by v Genesis začala bežať.
+                (Some(mapping), None) if !mapping.enabled => Some("disabled_in_ha"),
+                (Some(mapping), None) => match &mapping.rule {
+                    Some(rule) => {
+                        confirmed.push((
+                            item.entity_id.clone(),
+                            item.fingerprint.clone(),
+                            rule.clone(),
+                        ));
+                        None
+                    }
+                    None => Some("not_importable"),
+                },
+            };
+            if let Some(reason) = reason {
+                refused.push(serde_json::json!({"entity_id": item.entity_id, "reason": reason}));
+            }
+        }
+        if !refused.is_empty() {
+            return Err(migration_refused(refused));
+        }
+        confirmed
+    };
+
+    let mut outcomes = Vec::new();
+    for (entity_id, fingerprint, rule) in confirmed {
+        let started = {
+            let ledger = state.ledger.lock().await;
+            let plan = migrated_plan(&ledger, &state.household_id, &rule, &caller.actor_id)
+                .map_err(migration_internal)?;
+            match approve_triggered_plan(&state, &ledger, &plan, &caller.actor_id, &devices, &rooms)
+            {
+                Err(status) => Err(status),
+                Ok(()) => ha_migration::begin_move(
+                    &ledger,
+                    &state.household_id,
+                    &entity_id,
+                    &plan.plan_id,
+                    plan.revision,
+                    &fingerprint,
+                    &caller.actor_id,
+                    Utc::now(),
+                )
+                .map(|move_id| (move_id, plan))
+                .map_err(|error| {
+                    tracing::error!(%error, "HA migration move not recorded");
+                    StatusCode::INTERNAL_SERVER_ERROR
+                }),
+            }
+        };
+        let (move_id, plan) = match started {
+            Ok(started) => started,
+            Err(status) => {
+                outcomes.push(serde_json::json!({
+                    "entity_id": entity_id, "state": "not_moved",
+                    "reason": "rule_refused", "status": status.as_u16(),
+                }));
+                continue;
+            }
+        };
+        let switched = ha_migration::set_automation(ha_config, &entity_id, false).await;
+        let ledger = state.ledger.lock().await;
+        let (outcome, reason) = match switched {
+            ha_migration::Switch::Applied => ("moved", None),
+            // HA sa nezmenil: pravidlo sa zruší, aby nebežali dve kópie.
+            ha_migration::Switch::NotApplied(reason) => {
+                rule_trigger::deactivate(&ledger, &state.household_id, &plan.plan_id)
+                    .map_err(migration_internal)?;
+                ("move_failed", Some(reason))
+            }
+            // Nevie sa, či HA automatizáciu vypol. Pravidlo ostane: dve
+            // kópie nastavia tú istú hodnotu, žiadna kópia by nenastavila nič.
+            ha_migration::Switch::Unknown => ("moved", Some("ha_state_unverified")),
+        };
+        ha_migration::settle_move(&ledger, &move_id, outcome, reason)
+            .map_err(migration_internal)?;
+        tracing::info!(%entity_id, plan_id = %plan.plan_id, outcome, "HA automation moved");
+        outcomes.push(serde_json::json!({
+            "entity_id": entity_id, "move_id": move_id, "plan_id": plan.plan_id,
+            "revision": plan.revision, "state": outcome, "reason": reason,
+        }));
+    }
+    Ok(Json(serde_json::json!({ "automations": outcomes })))
+}
+
+/// ELYSIUM-481: vráti presunuté automatizácie do HA. Automatizácia sa v HA
+/// najprv zapne a až potom sa v Genesis zruší spúšťač, takže ani chvíľu
+/// nebeží nič. Schválené pravidlo ostane v histórii.
+async fn ha_migration_return(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<MigrationReturnRequest>,
+) -> Result<Json<Value>, MigrationRefusal> {
+    let caller = household_owner(&headers, &state)
+        .await
+        .map_err(|status| (status, Json(Value::Null)))?;
+    if !valid_migration_request(request.entity_ids.iter().map(String::as_str)) {
+        return Err(migration_refusal(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_migration_request",
+        ));
+    }
+    let Some(ha_config) = state.ha_config.as_ref() else {
+        return Err(migration_refusal(StatusCode::CONFLICT, "ha_not_configured"));
+    };
+    let moves = {
+        let ledger = state.ledger.lock().await;
+        let mut moves = Vec::new();
+        let mut refused = Vec::new();
+        for entity_id in &request.entity_ids {
+            match ha_migration::active_move(&ledger, &state.household_id, entity_id)
+                .map_err(migration_internal)?
+            {
+                Some(moved) => moves.push(moved),
+                None => {
+                    refused.push(serde_json::json!({"entity_id": entity_id, "reason": "not_moved"}))
+                }
+            }
+        }
+        if !refused.is_empty() {
+            return Err(migration_refused(refused));
+        }
+        moves
+    };
+    let mut outcomes = Vec::new();
+    for moved in moves {
+        let switched = ha_migration::set_automation(ha_config, &moved.entity_id, true).await;
+        let ledger = state.ledger.lock().await;
+        let (outcome, reason) = match switched {
+            ha_migration::Switch::Applied => {
+                rule_trigger::deactivate(&ledger, &state.household_id, &moved.plan_id)
+                    .map_err(migration_internal)?;
+                ha_migration::settle_return(&ledger, &moved.move_id, &caller.actor_id, Utc::now())
+                    .map_err(migration_internal)?;
+                ("returned", None)
+            }
+            // Pravidlo v Genesis ostáva, kým HA automatizáciu naozaj nezapne.
+            ha_migration::Switch::NotApplied(reason) => ("not_returned", Some(reason)),
+            ha_migration::Switch::Unknown => ("not_returned", Some("ha_state_unverified")),
+        };
+        tracing::info!(entity_id = %moved.entity_id, plan_id = %moved.plan_id, outcome, "HA automation return");
+        outcomes.push(serde_json::json!({
+            "entity_id": moved.entity_id, "move_id": moved.move_id, "plan_id": moved.plan_id,
+            "state": outcome, "reason": reason,
+        }));
+    }
+    Ok(Json(serde_json::json!({ "automations": outcomes })))
+}
+
+/// ELYSIUM-481: história presunov, najnovší prvý.
+async fn ha_migration_moves(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<ha_migration::Move>>, MigrationRefusal> {
+    household_owner(&headers, &state)
+        .await
+        .map_err(|status| (status, Json(Value::Null)))?;
+    let ledger = state.ledger.lock().await;
+    ha_migration::moves(&ledger, &state.household_id)
+        .map(Json)
+        .map_err(migration_internal)
+}
+
 /// ELYSIUM-481: náhľad migrácie z Home Assistanta. Z HA iba číta
 /// (`get_states`, `automation/config`) a nič nezapíše ani do Genesis.
 async fn ha_migration_preview(
     State(state): State<AppState>,
     headers: HeaderMap,
-) -> Result<Json<ha_migration::MigrationPreview>, (StatusCode, Json<Value>)> {
+) -> Result<Json<ha_migration::MigrationPreview>, MigrationRefusal> {
     household_owner(&headers, &state)
         .await
         .map_err(|status| (status, Json(Value::Null)))?;
-    let refusal = |status: StatusCode, code: &str| {
-        (
-            status,
-            Json(serde_json::json!({ "error": code, "detail": null })),
-        )
-    };
     let Some(ha_config) = state.ha_config.as_ref() else {
-        return Err(refusal(StatusCode::CONFLICT, "ha_not_configured"));
+        return Err(migration_refusal(StatusCode::CONFLICT, "ha_not_configured"));
     };
     // Bez zámku ledgeru: čítanie z HA môže trvať sekundy.
     let snapshot = ha_migration::read(ha_config)
         .await
-        .map_err(|error| match error {
-            ha_migration::MigrationError::Unavailable => {
-                refusal(StatusCode::SERVICE_UNAVAILABLE, "ha_unavailable")
-            }
-            ha_migration::MigrationError::Refused => refusal(StatusCode::BAD_GATEWAY, "ha_refused"),
-        })?;
+        .map_err(migration_read_refusal)?;
     let devices = state.inventory.devices().await;
     let rooms = state.ha_registry.snapshot().await;
     let ledger = state.ledger.lock().await;
-    let internal = |error: LedgerError| {
-        tracing::error!(%error, "migration preview failed");
-        refusal(StatusCode::INTERNAL_SERVER_ERROR, "internal_error")
-    };
-    let mut rules = Vec::new();
-    for rule in rule_trigger::active_rules(&ledger, &state.household_id).map_err(internal)? {
-        if let Some((plan, _)) =
-            plan_run::approved(&ledger, &state.household_id, &rule.plan_id, rule.revision)
-                .map_err(internal)?
-        {
-            rules.push(plan);
-        }
-    }
+    let rules = active_rule_plans(&ledger, &state.household_id).map_err(migration_internal)?;
     Ok(Json(ha_migration::preview(
         &snapshot,
         &devices,
@@ -7245,6 +7583,237 @@ mod tests {
             ledger_before
         );
         assert!(fake.power("light.living"));
+    }
+
+    async fn migration_state() -> (AppState, FakeHa) {
+        let (state, fake) = plan_state(&[
+            ("light.living", true),
+            ("light.other", false),
+            ("automation.lights_off", true),
+        ])
+        .await;
+        fake.automations.lock().unwrap().insert(
+            "automation.lights_off".to_owned(),
+            serde_json::json!({
+                "triggers": [{"trigger": "state", "entity_id": "light.living", "to": "off"}],
+                "actions": [{"action": "light.turn_off", "target": {"entity_id": "light.other"}}]
+            }),
+        );
+        (state, fake)
+    }
+
+    async fn migration_fingerprint(state: &AppState) -> String {
+        let (_, preview) = call(
+            state.clone(),
+            "GET",
+            "/v1/migration/ha/preview",
+            Some(&"o".repeat(32)),
+            None,
+        )
+        .await;
+        preview["automations"][0]["fingerprint"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    }
+
+    /// ELYSIUM-481: presun prebehne iba s odtlačkom z náhľadu. Genesis
+    /// pravidlo schváli a HA automatizáciu vypne; návrat to obráti a
+    /// schválené pravidlo ostane.
+    #[tokio::test]
+    async fn a_confirmed_move_hands_the_automation_to_genesis_and_return_gives_it_back() {
+        let (state, fake) = migration_state().await;
+        let owner = "o".repeat(32);
+        let move_body = |fingerprint: &str| {
+            serde_json::json!({"automations": [
+                {"entity_id": "automation.lights_off", "fingerprint": fingerprint}
+            ]})
+            .to_string()
+        };
+        let active = |state: &AppState| {
+            let state = state.clone();
+            async move {
+                rule_trigger::active_rules(&*state.ledger.lock().await, "pilot-home")
+                    .unwrap()
+                    .into_iter()
+                    .map(|rule| (rule.plan_id, rule.revision))
+                    .collect::<Vec<_>>()
+            }
+        };
+
+        // Bez odtlačku z náhľadu sa nezmení nič.
+        let (status, body) = call(
+            state.clone(),
+            "POST",
+            "/v1/migration/ha/move",
+            Some(&owner),
+            Some(move_body("0000")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(body["error"], "migration_not_confirmable");
+        assert_eq!(body["automations"][0]["reason"], "changed_since_preview");
+        assert!(fake.calls.lock().unwrap().is_empty());
+        assert!(active(&state).await.is_empty());
+        assert_eq!(
+            call(
+                state.clone(),
+                "POST",
+                "/v1/migration/ha/move",
+                Some(&"m".repeat(32)),
+                Some(move_body("0000"))
+            )
+            .await
+            .0,
+            StatusCode::FORBIDDEN
+        );
+
+        let fingerprint = migration_fingerprint(&state).await;
+        let (status, body) = call(
+            state.clone(),
+            "POST",
+            "/v1/migration/ha/move",
+            Some(&owner),
+            Some(move_body(&fingerprint)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["automations"][0]["state"], "moved");
+        assert_eq!(
+            body["automations"][0]["plan_id"],
+            "ha:automation.lights_off"
+        );
+        assert_eq!(
+            *fake.calls.lock().unwrap(),
+            [("automation.lights_off".to_owned(), false)]
+        );
+        assert!(!fake.power("automation.lights_off"));
+        assert_eq!(
+            active(&state).await,
+            [("ha:automation.lights_off".to_owned(), 1)]
+        );
+
+        // Presunutá automatizácia sa nepresunie druhýkrát a náhľad ju ukáže
+        // ako duplicitu pravidla, ktoré ju nahradilo.
+        let (status, body) = call(
+            state.clone(),
+            "POST",
+            "/v1/migration/ha/move",
+            Some(&owner),
+            Some(move_body(&fingerprint)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(body["automations"][0]["reason"], "already_moved");
+        let (_, preview) = call(
+            state.clone(),
+            "GET",
+            "/v1/migration/ha/preview",
+            Some(&owner),
+            None,
+        )
+        .await;
+        assert_eq!(preview["automations"][0]["status"], "duplicate");
+        assert_eq!(
+            preview["automations"][0]["duplicate_of"],
+            "ha:automation.lights_off"
+        );
+
+        let return_body = serde_json::json!({"entity_ids": ["automation.lights_off"]}).to_string();
+        let (status, body) = call(
+            state.clone(),
+            "POST",
+            "/v1/migration/ha/return",
+            Some(&owner),
+            Some(return_body.clone()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["automations"][0]["state"], "returned");
+        assert!(fake.power("automation.lights_off"));
+        assert!(active(&state).await.is_empty());
+        // Schválené pravidlo ostalo v histórii.
+        assert!(plan_run::approved(
+            &*state.ledger.lock().await,
+            "pilot-home",
+            "ha:automation.lights_off",
+            1
+        )
+        .unwrap()
+        .is_some());
+        let (status, body) = call(
+            state.clone(),
+            "POST",
+            "/v1/migration/ha/return",
+            Some(&owner),
+            Some(return_body),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(body["automations"][0]["reason"], "not_moved");
+
+        // Ten istý obsah sa znova presunie s tou istou revíziou.
+        let fingerprint = migration_fingerprint(&state).await;
+        let (_, body) = call(
+            state.clone(),
+            "POST",
+            "/v1/migration/ha/move",
+            Some(&owner),
+            Some(move_body(&fingerprint)),
+        )
+        .await;
+        assert_eq!(body["automations"][0]["revision"], 1);
+        let (_, history) = call(
+            state.clone(),
+            "GET",
+            "/v1/migration/ha/moves",
+            Some(&owner),
+            None,
+        )
+        .await;
+        let states: Vec<_> = history
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["state"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(states, ["moved", "returned"]);
+    }
+
+    /// Keď HA vypnutie odmietne, pravidlo v Genesis sa hneď zruší a
+    /// automatizácia ostane v HA, takže nebežia dve kópie.
+    #[tokio::test]
+    async fn a_move_that_home_assistant_refuses_leaves_everything_in_home_assistant() {
+        let (state, fake) = migration_state().await;
+        let fingerprint = migration_fingerprint(&state).await;
+        fake.script.lock().unwrap().push_back(FakeCall::Reject);
+        let (status, body) = call(
+            state.clone(),
+            "POST",
+            "/v1/migration/ha/move",
+            Some(&"o".repeat(32)),
+            Some(
+                serde_json::json!({"automations": [
+                    {"entity_id": "automation.lights_off", "fingerprint": fingerprint}
+                ]})
+                .to_string(),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["automations"][0]["state"], "move_failed");
+        assert_eq!(body["automations"][0]["reason"], "ha_refused");
+        assert!(fake.power("automation.lights_off"));
+        assert!(
+            rule_trigger::active_rules(&*state.ledger.lock().await, "pilot-home")
+                .unwrap()
+                .is_empty()
+        );
+        let ledger = state.ledger.lock().await;
+        assert_eq!(
+            ha_migration::active_move(&ledger, "pilot-home", "automation.lights_off").unwrap(),
+            None
+        );
     }
 
     /// ELYSIUM-483: audit vydaní vidí iba vlastník a nesie verziu, schému a

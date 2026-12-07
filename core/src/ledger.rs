@@ -173,6 +173,7 @@ impl Ledger {
         connection.execute_batch(crate::energy::SCHEMA)?;
         connection.execute_batch(crate::energy_plan::SCHEMA)?;
         connection.execute_batch(crate::energy_run::SCHEMA)?;
+        connection.execute_batch(crate::ha_migration::SCHEMA)?;
         connection.execute_batch(crate::upgrade::SCHEMA)?;
         crate::upgrade::write_meta(&connection)?;
         // Verzia sa zapíše až po tom, čo schéma naozaj existuje. Keby zápis

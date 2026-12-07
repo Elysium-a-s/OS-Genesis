@@ -463,6 +463,24 @@ pub fn approve(ledger: &Ledger, plan: &Plan, approved_by: &str) -> Result<(), Le
     Ok(())
 }
 
+/// The highest approved revision of a plan, if any.
+pub fn latest_approved(
+    ledger: &Ledger,
+    household_id: &str,
+    plan_id: &str,
+) -> Result<Option<Plan>, LedgerError> {
+    let json: Option<String> = ledger
+        .connection()
+        .query_row(
+            "SELECT plan_json FROM approved_plans WHERE household_id = ?1 AND plan_id = ?2
+             ORDER BY revision DESC LIMIT 1",
+            params![household_id, plan_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(json.map(|json| serde_json::from_str(&json)).transpose()?)
+}
+
 pub fn approved(
     ledger: &Ledger,
     household_id: &str,
