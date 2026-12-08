@@ -8728,8 +8728,7 @@ mod tests {
         (host, sets)
     }
 
-    /// ELYSIUM-476: zariadenie Shelly sa spáruje a ovláda cez ten istý ledger
-    /// povelov **bez Home Assistanta** a výsledok je potvrdený zariadením.
+    /// ELYSIUM-476: vyhľadanie Shelly v sieti smie spustiť iba vlastník.
     #[tokio::test]
     async fn shelly_discovery_requires_a_household_owner() {
         let mut state = test_state(None);
@@ -8748,6 +8747,8 @@ mod tests {
         );
     }
 
+    /// ELYSIUM-476: zariadenie Shelly sa spáruje a ovláda cez ten istý ledger
+    /// povelov **bez Home Assistanta** a výsledok je potvrdený zariadením.
     #[tokio::test]
     async fn a_shelly_device_pairs_and_takes_commands_without_home_assistant() {
         let mut state = test_state(None);
