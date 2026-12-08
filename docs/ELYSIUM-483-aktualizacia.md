@@ -58,6 +58,39 @@ Nahradená databáza ostane bajt po bajte ako `genesis-ledger-replaced-<čas>.sq
 
 Verziu app dáva obraz cez `GENESIS_APP_VERSION` (z `BUILD_VERSION`, teda z `config.yaml`).
 
+## Podpísanie a postupné vydanie obrazu
+
+Workflow `ha-app.yml` najprv zostaví ARM64 obraz, spustí smoke test a uloží
+presne tento obraz ako artifact. Až samostatný job na `main` ho načíta a má
+právo publikovať do GHCR. Značka `sha-<commit>` sa vytvorí prvá. Workflow z
+registra odčíta jej digest, podpíše **tento digest** cez Sigstore keyless a
+overí podpis s presnou identitou
+`https://github.com/Elysium-a-s/OS-Genesis/.github/workflows/ha-app.yml@refs/heads/main`
+a issuerom `https://token.actions.githubusercontent.com`. Až po úspešnej
+kontrole vznikne značka verzie z `config.yaml`; existujúca značka sa neprepisuje.
+Podpis nezávisí od dlhodobého súkromného kľúča. Digest a identita workflow sú
+zapísané vo verejnom transparentnom logu Sigstore.
+
+Toto je brána **publikovania**, nie vynútenie podpisu pri inštalácii. Home
+Assistant Supervisor sťahuje obraz podľa značky verzie a v tomto pilote
+samostatne nekontroluje identitu podpisu Cosign. Pred inštaláciou alebo
+aktualizáciou možno overiť digest vydanej značky a podpis príkazom:
+
+```bash
+image=ghcr.io/elysium-a-s/os-genesis-pilot
+version='<vydaná podpísaná verzia>'
+digest="$(docker buildx imagetools inspect "$image:$version" --format '{{json .Manifest}}' | jq -er .digest)"
+cosign verify "$image@$digest" \
+  --certificate-identity 'https://github.com/Elysium-a-s/OS-Genesis/.github/workflows/ha-app.yml@refs/heads/main' \
+  --certificate-oidc-issuer 'https://token.actions.githubusercontent.com'
+```
+
+Značka verzie sa pri tejto kontrole musí vzťahovať na digest, ktorý sa
+skutočne nainštaluje. Samostatný Linux aktualizátor v ELYSIUM-478 bude musieť
+overenie vykonať **pred** spustením kandidáta a odmietnuť chýbajúci alebo
+nesprávny podpis. Bez tejto časti nie je splnené „neplatný balík sa nespustí“
+na samostatnom hardvéri.
+
 ## Zálohy Home Assistanta
 
 App má `backup: cold`. Záloha Home Assistanta ju zastaví, skopíruje `/data` a spustí znova. Za behu by mohla zachytiť SQLite súbor v strede zápisu. Záloha HA nesie verziu app aj jej dáta, takže jej obnova vráti oboje naraz. Platí však to isté ako pri obnove vyššie, a Genesis to tu nevie zachytiť: obnovená záloha HA vráti aj kreditívy, ktoré sa po nej odobrali. Po obnove zálohy HA preto skontrolujte `GET /v1/credentials` a odoberte, čo už nemá platiť.
@@ -87,6 +120,6 @@ Obnovu poškodenej databázy a návrat na staršiu verziu na jednotke takto over
 
 ## Čo nie je hotové
 
-- **Podpis obrazu.** Supervisor sťahuje `<image>:<version>` z GHCR cez TLS a overuje digest manifestu, nie podpis vydavateľa. Podpis cez Sigstore (cosign keyless) by do verejného transparentného logu zapísal digest a identitu repozitára a workflow. To je rozhodnutie vlastníka a v tomto kroku nie je urobené. Kontrola „neplatný balík sa nespustí“ je dnes splnená na úrovni databázy (nečitateľná alebo nepovolená schéma sa nespustí), nie na úrovni obrazu.
+- **Vynútenie podpisu pri sťahovaní.** Publikačná brána podpis overí pred vydaním značky verzie, ale Supervisor ho pri sťahovaní sám nekontroluje. Neplatný balík sa dnes odmietne na úrovni databázy (schéma a integrita), nie ako obraz pred štartom.
 - **Samostatná jednotka bez HA** (ELYSIUM-478) bude potrebovať vlastný aktualizátor s overením podpisu balíka pred spustením. Tento modul je jeho databázová polovica.
 - **Fyzické overenie na HA Green.** Postup je vyššie a zatiaľ ho nikto neprešiel.
